@@ -351,6 +351,63 @@ impl NetProxy {
         self.port
     }
 
+    pub fn is_running(&self) -> bool {
+        !self.thread.is_finished()
+    }
+
+    /// Add a mandatory TCP connect ruleset to a Linux launch. This layer
+    /// remains enforced even if the platform sandbox downgrades its ABI.
+    #[cfg(target_os = "linux")]
+    pub fn require_linux_tcp_rules(
+        &self,
+        command: &mut std::process::Command,
+        policy: &crate::SandboxPolicy,
+    ) -> Result<(), String> {
+        use landlock::{
+            AccessNet, CompatLevel, Compatible, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
+            RulesetStatus,
+        };
+        use std::os::unix::process::CommandExt;
+
+        if !policy.net_blocked() || policy.net_proxy_port() != Some(self.port) {
+            return Err("the sandbox policy must block network and use this proxy port".into());
+        }
+        let connect = AccessNet::ConnectTcp;
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(connect)
+            .and_then(|ruleset| ruleset.create())
+            .and_then(|ruleset| ruleset.add_rule(NetPort::new(self.port, connect)))
+            .map_err(|err| format!("Landlock TCP enforcement requires ABI 4 or newer: {err}"))?;
+        for allowed in policy
+            .kernel_net_ports()?
+            .into_iter()
+            .filter(|rule| rule.loopback)
+        {
+            ruleset = ruleset
+                .add_rule(NetPort::new(allowed.port, connect))
+                .map_err(|err| {
+                    format!("could not permit local TCP port {}: {err}", allowed.port)
+                })?;
+        }
+
+        // SAFETY: The child only duplicates the ruleset fd and applies it
+        // via prctl/landlock_restrict_self before exec.
+        unsafe {
+            command.pre_exec(move || {
+                let status = ruleset
+                    .try_clone()?
+                    .restrict_self()
+                    .map_err(std::io::Error::other)?;
+                if status.ruleset != RulesetStatus::FullyEnforced {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            });
+        }
+        Ok(())
+    }
+
     /// Build the value to inject as `ALL_PROXY` / `all_proxy`.
     /// SOCKS5 is protocol-agnostic — it gates both HTTP and HTTPS (and any
     /// other TCP protocol) with a single env var, unlike HTTP CONNECT which
@@ -1598,5 +1655,94 @@ mod tests {
         }
         let reply = http_exchange(&mut proxy_client(proxy.port()), "GET / HTTP/1.1\r\n\r\n");
         assert!(reply.starts_with("HTTP/1.1 400 "), "{reply}");
+    }
+
+    fn socks5_exchange(proxy: &NetProxy, frame: &[u8]) -> (TcpStream, u8) {
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(&frame[..3]).unwrap();
+        let mut auth = [0u8; 2];
+        stream.read_exact(&mut auth).unwrap();
+        assert_eq!(auth, [5, 0]);
+        stream.write_all(&frame[3..]).unwrap();
+        let mut reply = [0u8; 10];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], 5);
+        (stream, reply[1])
+    }
+
+    #[test]
+    fn proxy_enforces_port_for_domain_and_ipv4_frames() {
+        let _guard = lock_proxy_ports();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let allowed = upstream.local_addr().unwrap().port();
+        let denied = other.local_addr().unwrap().port();
+        let proxy =
+            NetProxy::start(NetAllowlist::new(vec![format!("127.0.0.1:{allowed}")])).unwrap();
+
+        for frame in [
+            socks5_domain_frame("127.0.0.1", allowed),
+            socks5_ipv4_frame([127, 0, 0, 1], allowed),
+        ] {
+            assert_eq!(socks5_exchange(&proxy, &frame).1, 0);
+        }
+        for frame in [
+            socks5_domain_frame("127.0.0.1", denied),
+            socks5_ipv4_frame([127, 0, 0, 1], denied),
+        ] {
+            assert_eq!(socks5_exchange(&proxy, &frame).1, 2);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn required_linux_rules_enforce_tcp_ports() {
+        use std::process::Command;
+
+        const PROBE: &str = "SHADI_TEST_PROXY_PORTS";
+        if let Ok(ports) = std::env::var(PROBE) {
+            let mut ports = ports.split(',').map(|port| port.parse::<u16>().unwrap());
+            for permitted in ports.by_ref().take(2) {
+                TcpStream::connect(("127.0.0.1", permitted)).unwrap();
+            }
+            let denied = TcpStream::connect(("127.0.0.1", ports.next().unwrap())).unwrap_err();
+            assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+            return;
+        }
+
+        let _guard = lock_proxy_ports();
+        let proxy = NetProxy::start(NetAllowlist::new(vec![])).unwrap();
+        let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = local_listener.local_addr().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let policy = crate::SandboxPolicy::new()
+            .block_network(true)
+            .with_net_proxy_port(proxy.port())
+            .allow_network_destination(local.to_string())
+            .allow_network_destination(format!("example.test:{upstream_port}"));
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "net_proxy::tests::required_linux_rules_enforce_tcp_ports",
+            ])
+            .env(
+                PROBE,
+                format!("{},{},{upstream_port}", proxy.port(), local.port()),
+            );
+        proxy
+            .require_linux_tcp_rules(&mut command, &policy)
+            .unwrap();
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 }

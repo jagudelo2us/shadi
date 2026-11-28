@@ -5,6 +5,8 @@ use agent_transport_slim::{
 };
 use shadi_sandbox::SandboxedChild;
 
+const REQUIRE_NET_PROXY_ENV: &str = "SHADI_REQUIRE_NET_PROXY";
+
 #[cfg(all(not(test), unix))]
 fn install_interrupt_flag() -> Option<std::sync::Arc<std::sync::atomic::AtomicUsize>> {
     use signal_hook::consts::signal::{SIGHUP, SIGINT, SIGQUIT, SIGTERM};
@@ -74,6 +76,7 @@ fn wait_for_child_or_interrupt(
     terminate_requested: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     restart_requested: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>,
     grace: std::time::Duration,
+    required_proxy: Option<&NetProxy>,
 ) -> std::io::Result<ChildWaitOutcome> {
     use std::sync::atomic::Ordering::SeqCst;
 
@@ -84,6 +87,11 @@ fn wait_for_child_or_interrupt(
     // The child's own status, once it exited while stopping.
     let mut exited: Option<std::process::ExitStatus> = None;
     loop {
+        if required_proxy.is_some_and(|proxy| !proxy.is_running()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(std::io::Error::other("required network proxy stopped"));
+        }
         if exited.is_none() {
             if let Some(status) = child.try_wait()? {
                 if kill_at.is_none() {
@@ -249,7 +257,31 @@ pub(crate) fn run_sandboxed_command(
     file_policy: &PolicyFile,
     cwd: &Path,
 ) -> ExitCode {
-    let cmd_name = cli.run_command.first().map(|cmd| cmd.as_str()).unwrap_or("");
+    let require_net_proxy = match std::env::var(REQUIRE_NET_PROXY_ENV) {
+        Ok(value) if value == "1" => true,
+        Ok(value) if value == "0" => false,
+        Err(std::env::VarError::NotPresent) => false,
+        _ => {
+            eprintln!("{REQUIRE_NET_PROXY_ENV} must be 0 or 1");
+            return ExitCode::from(2);
+        }
+    };
+    if require_net_proxy {
+        if !resolved.policy.net_blocked() {
+            eprintln!("{REQUIRE_NET_PROXY_ENV}=1 requires a network-blocked sandbox policy");
+            return ExitCode::from(2);
+        }
+        if !cfg!(any(target_os = "linux", target_os = "macos")) {
+            eprintln!("{REQUIRE_NET_PROXY_ENV}=1 requires Landlock or Seatbelt TCP enforcement");
+            return ExitCode::from(1);
+        }
+    }
+
+    let cmd_name = cli
+        .run_command
+        .first()
+        .map(|cmd| cmd.as_str())
+        .unwrap_or("");
     let policy_source = cli
         .policy_file
         .as_ref()
@@ -264,6 +296,35 @@ pub(crate) fn run_sandboxed_command(
         "allowed"
     };
 
+    let (mut net_proxy_handle, net_allowlist) = if cli.watch_policy || require_net_proxy {
+        let initial = resolved
+            .policy
+            .net_allow()
+            .iter()
+            .map(|dest| shadi_sandbox::normalize_net_allow(dest))
+            .collect();
+        let allowlist = NetAllowlist::new(initial);
+        match NetProxy::start(allowlist.clone()) {
+            Ok(proxy) => {
+                eprintln!(
+                    "network proxy (DNS-name enforcement gate): 127.0.0.1:{}",
+                    proxy.port()
+                );
+                (Some(proxy), Some(allowlist))
+            }
+            Err(err) if require_net_proxy => {
+                eprintln!("failed to start required network proxy: {err}");
+                return ExitCode::from(1);
+            }
+            Err(err) => {
+                eprintln!("warning: failed to start network enforcement proxy: {err}; network policy changes will require restart");
+                (None, None)
+            }
+        }
+    } else {
+        (None, None)
+    };
+
     let mut snapshot = GitSnapshotSession::start(cli, resolved, cwd);
     let snapshot_enabled = snapshot.is_some();
 
@@ -271,48 +332,9 @@ pub(crate) fn run_sandboxed_command(
     let mut control_live = None;
     let mut terminate_requested = None;
     let mut restart_requested = None;
-    // The proxy is kept alive for the lifetime of `run_sandboxed_command`.
-    // It is restarted on the same port when the child is relaunched —
-    // required on macOS where the Seatbelt profile bakes in the proxy port,
-    // and consistent on Linux (Landlock rule also contains the port).
-    let mut net_proxy_handle: Option<NetProxy>;
     let _control_handle = if cli.watch_policy {
         let terminate_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let restart_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
-
-        // Start the network enforcement proxy.  The kernel sandbox
-        // (Landlock on Linux, Seatbelt on macOS) is set to allow outbound TCP
-        // only to this loopback port, so the proxy is the sole exit gate.
-        // DNS-name allowlist is enforced here; policy patches update the shared
-        // allowlist in-place without restarting the child.
-        // On Windows: kernel channel enforcement is not available without
-        // elevated privileges; proxy env vars are set but can be bypassed.
-        let (net_allowlist, proxy_opt) = {
-            // Normalized like a runtime --add-net-allow, so `host:443` at launch
-            // means what it means at runtime (agntcy/shadi#430).
-            let initial = resolved
-                .policy
-                .net_allow()
-                .iter()
-                .map(|dest| shadi_sandbox::normalize_net_allow(dest))
-                .collect();
-            let al = NetAllowlist::new(initial);
-            match NetProxy::start(al.clone()) {
-                Ok(proxy) => {
-                    eprintln!(
-                        "network proxy (DNS-name enforcement gate): 127.0.0.1:{}",
-                        proxy.port()
-                    );
-                    (Some(al), Some(proxy))
-                }
-                Err(err) => {
-                    eprintln!("warning: failed to start network enforcement proxy: {err}; network policy changes will require restart");
-                    (None, None)
-                }
-            }
-        };
-        net_proxy_handle = proxy_opt;
-
         let live = std::sync::Arc::new(std::sync::Mutex::new(LivePolicy {
             policy: resolved.policy.clone(),
             blocked: resolved.blocked.clone(),
@@ -323,7 +345,12 @@ pub(crate) fn run_sandboxed_command(
             staged_read: Vec::new(),
             staged_write: Vec::new(),
             staged_allow: Vec::new(),
-            live_net_allowlist: net_allowlist,
+            // Watch patches reduce entries to host names, losing port constraints.
+            live_net_allowlist: if require_net_proxy {
+                None
+            } else {
+                net_allowlist
+            },
             secret_rules: crate::policy_watch::SecretRulesSnapshot::default(),
         }));
         let pid = std::process::id();
@@ -352,7 +379,6 @@ pub(crate) fn run_sandboxed_command(
             }
         }
     } else {
-        net_proxy_handle = None;
         None
     };
 
@@ -426,7 +452,39 @@ pub(crate) fn run_sandboxed_command(
             }
         }
 
-        let mut child = match spawn_sandboxed(&mut command, &runtime_policy) {
+        let required_proxy = if require_net_proxy {
+            net_proxy_handle.as_ref()
+        } else {
+            None
+        };
+        let spawn = (|| {
+            if require_net_proxy {
+                let proxy = required_proxy
+                    .filter(|proxy| proxy.is_running())
+                    .ok_or_else(|| {
+                        shadi_sandbox::SandboxError::ApplyFailed(
+                            "required network proxy is down".into(),
+                        )
+                    })?;
+                if !runtime_policy.net_blocked()
+                    || runtime_policy.net_proxy_port() != Some(proxy.port())
+                {
+                    return Err(shadi_sandbox::SandboxError::ApplyFailed(
+                        "sandbox policy lost the required network proxy".into(),
+                    ));
+                }
+                #[cfg(target_os = "linux")]
+                proxy
+                    .require_linux_tcp_rules(&mut command, &runtime_policy)
+                    .map_err(shadi_sandbox::SandboxError::ApplyFailed)?;
+                let https_proxy = format!("http://127.0.0.1:{}", proxy.port());
+                command.env("HTTPS_PROXY", &https_proxy);
+                command.env("https_proxy", &https_proxy);
+                command.env_remove(REQUIRE_NET_PROXY_ENV);
+            }
+            spawn_sandboxed(&mut command, &runtime_policy)
+        })();
+        let mut child = match spawn {
             Ok(child) => child,
             Err(err) => {
                 span.record("exit.code", &-1);
@@ -509,6 +567,7 @@ pub(crate) fn run_sandboxed_command(
             terminate_requested.as_ref(),
             restart_requested.as_ref(),
             STOP_GRACE,
+            required_proxy,
         ) {
             Ok(ChildWaitOutcome::RestartRequested) => {
                 let bridge_report = match stop_internal_slim_bridge(slim_bridge.take()) {
@@ -536,10 +595,9 @@ pub(crate) fn run_sandboxed_command(
                 if let Some(pending) = pending_trusted_secrets.as_mut() {
                     pending.close_parent_fds();
                 }
-                // Restart the proxy on the same port.  The new child will get a
-                // fresh kernel sandbox rule with the same port number, so the
-                // proxy must rebind there (mandatory on macOS / Seatbelt).
-                if let Some(proxy) = net_proxy_handle.take() {
+                // Keep the required listener bound across relaunches.
+                // Legacy watch mode rebinds the proxy to its existing port.
+                if let Some(proxy) = net_proxy_handle.take_if(|_| !require_net_proxy) {
                     let allowlist = control_live
                         .as_ref()
                         .and_then(|live| live.lock().ok())
@@ -797,7 +855,11 @@ impl GitSnapshotSession {
         })
     }
 
-    pub(crate) fn finish(&mut self, exit_code: Option<i32>, error: Option<String>) -> Result<PathBuf, String> {
+    pub(crate) fn finish(
+        &mut self,
+        exit_code: Option<i32>,
+        error: Option<String>,
+    ) -> Result<PathBuf, String> {
         let finished_at_ms = unix_timestamp_ms();
         self.artifact.timestamps.finished_at_ms = Some(finished_at_ms);
         self.artifact.timestamps.duration_ms =
@@ -1055,7 +1117,11 @@ fn sanitize_snapshot_component(value: &str) -> String {
     out.trim_matches('-').chars().take(48).collect()
 }
 
-fn snapshot_policy_value(policy: &SandboxPolicy, blocked: &HashSet<String>, allow: &HashSet<String>) -> Value {
+fn snapshot_policy_value(
+    policy: &SandboxPolicy,
+    blocked: &HashSet<String>,
+    allow: &HashSet<String>,
+) -> Value {
     match format_policy(policy, blocked, allow) {
         Ok(output) => serde_json::from_str(&output).unwrap_or_else(|_| Value::String(output)),
         Err(err) => Value::String(err),
@@ -1080,7 +1146,9 @@ fn capture_git_snapshot(cwd: &Path, include_untracked: bool) -> GitSnapshotRecor
         Ok(repo_roots) => {
             let repositories = repo_roots
                 .into_iter()
-                .map(|repo_root| capture_git_repository_snapshot(cwd, &repo_root, include_untracked))
+                .map(|repo_root| {
+                    capture_git_repository_snapshot(cwd, &repo_root, include_untracked)
+                })
                 .collect::<Vec<_>>();
 
             let mut record = GitSnapshotRecord {
@@ -1116,7 +1184,11 @@ fn capture_git_snapshot(cwd: &Path, include_untracked: bool) -> GitSnapshotRecor
     }
 }
 
-fn capture_git_repository_snapshot(cwd: &Path, repo_root: &Path, include_untracked: bool) -> GitTrackedRepository {
+fn capture_git_repository_snapshot(
+    cwd: &Path,
+    repo_root: &Path,
+    include_untracked: bool,
+) -> GitTrackedRepository {
     let repo_root_string = repo_root.display().to_string();
     match collect_git_repo_state(repo_root, include_untracked) {
         Ok(before) => GitTrackedRepository {
@@ -1238,9 +1310,15 @@ fn detect_git_repo_root(cwd: &Path) -> Result<Option<PathBuf>, String> {
     Ok(Some(PathBuf::from(root)))
 }
 
-fn collect_git_repo_state(repo_root: &Path, include_untracked: bool) -> Result<GitRepoState, String> {
+fn collect_git_repo_state(
+    repo_root: &Path,
+    include_untracked: bool,
+) -> Result<GitRepoState, String> {
     let head = run_git_capture_optional(repo_root, &["rev-parse", "HEAD"])?;
-    let status = run_git_capture(repo_root, &["status", "--porcelain=v1", "--untracked-files=all"])?;
+    let status = run_git_capture(
+        repo_root,
+        &["status", "--porcelain=v1", "--untracked-files=all"],
+    )?;
     let status_porcelain = split_nonempty_lines(&status);
     let diff_binary = run_git_capture(repo_root, &["diff", "--binary"])?;
     let untracked_inventory = if include_untracked {
@@ -1296,7 +1374,10 @@ fn build_git_repo_state_hashes(
     }
 }
 
-fn build_git_state_comparison(before: Option<&GitRepoState>, after: Option<&GitRepoState>) -> Option<GitStateComparison> {
+fn build_git_state_comparison(
+    before: Option<&GitRepoState>,
+    after: Option<&GitRepoState>,
+) -> Option<GitStateComparison> {
     let before = before?;
     let after = after?;
 
@@ -1420,7 +1501,7 @@ fn unix_timestamp_ms() -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{Cli, PolicyFile, resolve_policy};
+    use crate::{resolve_policy, Cli, PolicyFile};
     #[cfg(unix)]
     use std::sync::atomic::{AtomicBool, AtomicUsize};
     #[cfg(any(target_os = "macos", target_os = "linux"))]
@@ -1543,7 +1624,10 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn build_test_client_config(endpoint: &str, tls: &TestTlsMaterial) -> slim_bindings::ClientConfig {
+    fn build_test_client_config(
+        endpoint: &str,
+        tls: &TestTlsMaterial,
+    ) -> slim_bindings::ClientConfig {
         let mut config = slim_bindings::ClientConfig::default();
         config.endpoint = format!("https://{endpoint}");
         config.tls = slim_bindings::TlsClientConfig {
@@ -1563,7 +1647,10 @@ mod tests {
     }
 
     #[cfg(any(target_os = "macos", target_os = "linux"))]
-    fn build_test_server_config(endpoint: &str, tls: &TestTlsMaterial) -> slim_bindings::ServerConfig {
+    fn build_test_server_config(
+        endpoint: &str,
+        tls: &TestTlsMaterial,
+    ) -> slim_bindings::ServerConfig {
         let mut config = slim_bindings::ServerConfig::default();
         config.endpoint = endpoint.to_string();
         config.tls = slim_bindings::TlsServerConfig {
@@ -1611,11 +1698,14 @@ mod tests {
             signal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
 
-        let outcome = wait_for_child_or_interrupt(&mut child, None, Some(&terminate_requested), None, STOP_GRACE)
+        let outcome = wait_for_child_or_interrupt(&mut child, None, Some(&terminate_requested), None, STOP_GRACE, None)
             .expect("wait for terminated child");
         match outcome {
             ChildWaitOutcome::Terminated(status) => assert!(!status.success()),
-            other => panic!("expected Terminated, got {:?}", std::mem::discriminant(&other)),
+            other => panic!(
+                "expected Terminated, got {:?}",
+                std::mem::discriminant(&other)
+            ),
         }
     }
 
@@ -1630,11 +1720,14 @@ mod tests {
         let interrupted = Arc::new(AtomicUsize::new(0));
         interrupt_after(&interrupted, &[100]);
 
-        let outcome = wait_for_child_or_interrupt(&mut child, Some(&interrupted), None, None, STOP_GRACE)
+        let outcome = wait_for_child_or_interrupt(&mut child, Some(&interrupted), None, None, STOP_GRACE, None)
             .expect("wait for interrupted child");
         match outcome {
             ChildWaitOutcome::Terminated(status) => assert!(!status.success()),
-            other => panic!("expected Terminated, got {:?}", std::mem::discriminant(&other)),
+            other => panic!(
+                "expected Terminated, got {:?}",
+                std::mem::discriminant(&other)
+            ),
         }
     }
 
@@ -1654,7 +1747,7 @@ mod tests {
             signal_flag.store(true, std::sync::atomic::Ordering::SeqCst);
         });
 
-        let outcome = wait_for_child_or_interrupt(&mut child, None, None, Some(&restart_requested), STOP_GRACE)
+        let outcome = wait_for_child_or_interrupt(&mut child, None, None, Some(&restart_requested), STOP_GRACE, None)
             .expect("wait for restart");
         assert!(matches!(outcome, ChildWaitOutcome::RestartRequested));
     }
@@ -1662,12 +1755,10 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn wait_for_child_or_interrupt_returns_exited_when_child_exits_normally() {
-        let child = Command::new("/usr/bin/true")
-            .spawn()
-            .expect("spawn true");
+        let child = Command::new("/usr/bin/true").spawn().expect("spawn true");
         let mut child = SandboxedChild::from_std(child);
 
-        let outcome = wait_for_child_or_interrupt(&mut child, None, None, None, STOP_GRACE)
+        let outcome = wait_for_child_or_interrupt(&mut child, None, None, None, STOP_GRACE, None)
             .expect("wait for exit");
         match outcome {
             ChildWaitOutcome::Exited(status) => assert!(status.success()),
@@ -1701,6 +1792,7 @@ mod tests {
             Some(&terminate),
             Some(&restart),
             STOP_GRACE,
+            None,
         )
         .expect("wait");
         assert!(matches!(outcome, ChildWaitOutcome::Terminated(_)));
@@ -1766,6 +1858,7 @@ mod tests {
             None,
             None,
             std::time::Duration::from_secs(10),
+            None,
         )
         .expect("wait");
 
@@ -1790,7 +1883,7 @@ mod tests {
         let start = std::time::Instant::now();
 
         let outcome =
-            wait_for_child_or_interrupt(&mut child, Some(&interrupted), None, None, grace)
+            wait_for_child_or_interrupt(&mut child, Some(&interrupted), None, None, grace, None)
                 .expect("wait");
 
         match outcome {
@@ -1818,6 +1911,7 @@ mod tests {
             None,
             None,
             std::time::Duration::from_secs(30),
+            None,
         )
         .expect("wait");
 
@@ -1843,6 +1937,7 @@ mod tests {
             None,
             None,
             std::time::Duration::from_secs(30),
+            None,
         )
         .expect("wait");
 
@@ -1889,7 +1984,7 @@ mod tests {
         let start = std::time::Instant::now();
 
         let outcome =
-            wait_for_child_or_interrupt(&mut child, Some(&interrupted), None, None, grace)
+            wait_for_child_or_interrupt(&mut child, Some(&interrupted), None, None, grace, None)
                 .expect("wait");
 
         match outcome {
@@ -1944,6 +2039,7 @@ mod tests {
             None,
             None,
             std::time::Duration::from_secs(5),
+            None,
         )
         .expect("wait");
         let elapsed = start.elapsed();
@@ -2173,7 +2269,10 @@ mod tests {
 
         std::env::set_var("SHADI_TMP_DIR", tmp_root.path());
         std::env::set_var("SLIM_ENDPOINT", "127.0.0.1:65535");
-        std::env::set_var("SLIM_SHARED_SECRET", "my_shared_secret_for_testing_purposes_only");
+        std::env::set_var(
+            "SLIM_SHARED_SECRET",
+            "my_shared_secret_for_testing_purposes_only",
+        );
         std::env::remove_var("SLIM_TLS_CERT");
         std::env::remove_var("SLIM_TLS_KEY");
         std::env::remove_var("SLIM_TLS_CA");
@@ -2250,15 +2349,20 @@ mod tests {
                 "sandbox-snapshot-test-participant-{}",
                 std::process::id()
             ));
-            let participant_name = slim_bindings::Name::from_string(
-                "agntcy/shadi/secops-a".to_string(),
-            )
-            .map_err(format_slim_error)?;
+            let participant_name =
+                slim_bindings::Name::from_string("agntcy/shadi/secops-a".to_string())
+                    .map_err(format_slim_error)?;
             let connection_id = participant_service
-                .connect(build_test_client_config(&endpoint_for_participant, &participant_tls))
+                .connect(build_test_client_config(
+                    &endpoint_for_participant,
+                    &participant_tls,
+                ))
                 .map_err(format_slim_error)?;
             let participant_app = participant_service
-                .create_app_with_secret(Arc::new(participant_name.clone()), TEST_SHARED_SECRET.to_string())
+                .create_app_with_secret(
+                    Arc::new(participant_name.clone()),
+                    TEST_SHARED_SECRET.to_string(),
+                )
                 .map_err(format_slim_error)?;
 
             participant_app
@@ -2367,7 +2471,10 @@ mod tests {
         let dir = temp_dir();
         run_git(dir.path(), &["init"]);
         run_git(dir.path(), &["config", "user.name", "SHADI Tests"]);
-        run_git(dir.path(), &["config", "user.email", "shadi-tests@example.com"]);
+        run_git(
+            dir.path(),
+            &["config", "user.email", "shadi-tests@example.com"],
+        );
         run_git(dir.path(), &["config", "commit.gpgsign", "false"]);
         dir
     }
@@ -2384,7 +2491,10 @@ mod tests {
         std::fs::create_dir_all(&repo_path).expect("create nested repo dir");
         run_git(&repo_path, &["init"]);
         run_git(&repo_path, &["config", "user.name", "SHADI Tests"]);
-        run_git(&repo_path, &["config", "user.email", "shadi-tests@example.com"]);
+        run_git(
+            &repo_path,
+            &["config", "user.email", "shadi-tests@example.com"],
+        );
         run_git(&repo_path, &["config", "commit.gpgsign", "false"]);
         repo_path
     }
@@ -2538,8 +2648,11 @@ mod tests {
     fn run_git_capture_optional_returns_none_on_git_failures() {
         let repo = init_git_repo();
         let repo_path = repo.path().canonicalize().expect("canonical repo");
-        let output = run_git_capture_optional(&repo_path, &["show-ref", "--verify", "refs/heads/does-not-exist"])
-            .expect("optional git output");
+        let output = run_git_capture_optional(
+            &repo_path,
+            &["show-ref", "--verify", "refs/heads/does-not-exist"],
+        )
+        .expect("optional git output");
         assert!(output.is_none());
     }
 
