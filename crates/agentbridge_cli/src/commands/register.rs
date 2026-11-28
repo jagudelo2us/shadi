@@ -1,7 +1,9 @@
+use std::cell::Cell;
+use std::ffi::OsStr;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Once};
 use std::time::Duration;
 
 use a2a::event::StreamResponse;
@@ -19,7 +21,7 @@ use agentbridge::{
     },
     dir_registry::DirError,
     local_registry::{LocalAdapterRecord, LocalAdapterRegistry},
-    CliAdapter,
+    CliAdapter, CliAdapterError, TrackedSubprocess,
 };
 use async_trait::async_trait;
 use futures::stream::BoxStream;
@@ -50,6 +52,11 @@ pub struct DirPublishOptions<'a> {
 /// (`grpc`, `jsonrpc`, or `http+json`) at that `host:port`. When `dir_publish`
 /// is provided, the adapter's real `AgentCard` is published to the Agent
 /// Directory before the adapter starts serving.
+///
+/// `AGENTBRIDGE_SUBPROCESS_TIMEOUT_SECS` sets the profile adapter's subprocess
+/// deadline per request, including a stale-session retry. It accepts an integer
+/// from 1 to 300 seconds and defaults to 300. For example,
+/// `AGENTBRIDGE_SUBPROCESS_TIMEOUT_SECS=120 agentbridge register --tool codex`.
 pub fn run(
     tool: &str,
     command: Option<&str>,
@@ -66,7 +73,11 @@ pub fn run(
         if let Some(profile) = load_profile(tool).map_err(|e| anyhow::anyhow!("{e}"))? {
             let work_dir = register_work_dir(command);
             let id = profile.id.clone();
-            let adapter = Arc::new(ProfileAdapter::new(profile, work_dir.clone()));
+            let timeout =
+                register_subprocess_timeout(std::env::var_os(SUBPROCESS_TIMEOUT_ENV).as_deref())?;
+            let adapter = Arc::new(
+                ProfileAdapter::new(profile, work_dir.clone()).with_subprocess_timeout(timeout),
+            );
             println!(
                 "Registered {id} adapter from profile (agent id: {}, dir: {})",
                 adapter.agent_id().0,
@@ -130,6 +141,26 @@ pub fn run(
         }
     }
     Ok(())
+}
+
+const SUBPROCESS_TIMEOUT_ENV: &str = "AGENTBRIDGE_SUBPROCESS_TIMEOUT_SECS";
+
+fn register_subprocess_timeout(value: Option<&OsStr>) -> anyhow::Result<Duration> {
+    let default = TrackedSubprocess::DEFAULT_TIMEOUT;
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let max = default.as_secs();
+    value
+        .to_str()
+        .and_then(|value| value.parse::<u64>().ok())
+        .filter(|seconds| (1..=max).contains(seconds))
+        .map(Duration::from_secs)
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "{SUBPROCESS_TIMEOUT_ENV} must be a whole number of seconds from 1 to {max}"
+            )
+        })
 }
 
 fn register_work_dir(command: Option<&str>) -> PathBuf {
@@ -252,10 +283,42 @@ struct AgentBridgeExecutor {
     verbose: bool,
 }
 
+thread_local! {
+    static ADAPTER_WORKER: Cell<bool> = const { Cell::new(false) };
+}
+
+fn install_adapter_panic_hook() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let previous = std::panic::take_hook();
+        std::panic::set_hook(Box::new(move |info| {
+            // The executor reports this panic after joining the worker.
+            if !ADAPTER_WORKER.try_with(Cell::get).unwrap_or(false) {
+                previous(info);
+            }
+        }));
+    });
+}
+
+fn run_adapter<T>(run: impl FnOnce() -> T) -> T {
+    struct ResetFlag<'a>(&'a Cell<bool>, bool);
+
+    impl Drop for ResetFlag<'_> {
+        fn drop(&mut self) {
+            self.0.set(self.1);
+        }
+    }
+
+    ADAPTER_WORKER.with(|flag| {
+        let _reset = ResetFlag(flag, flag.replace(true));
+        run()
+    })
+}
+
 fn preview(s: &str, max: usize) -> String {
     let first_line = s.lines().find(|l| !l.trim().is_empty()).unwrap_or(s);
     if first_line.len() > max {
-        format!("{}…", &first_line[..max])
+        format!("{}…", &first_line[..first_line.floor_char_boundary(max)])
     } else {
         first_line.to_string()
     }
@@ -539,25 +602,30 @@ impl AgentExecutor for AgentBridgeExecutor {
 
         let respond = async move {
             let started = std::time::Instant::now();
-            let response_text = if is_peer_handoff_packet(&prompt) {
+            let result = if is_peer_handoff_packet(&prompt) {
                 // Do not run the coding CLI on a peer handoff. The last run
                 // asked the model to "acknowledge" empty context; Claude
                 // died on stdin and Copilot said no files were shared.
-                format!("stored handoff ({})", preview(&prompt, 80))
+                Ok(format!("stored handoff ({})", preview(&prompt, 80)))
             } else {
                 let prompt_for_cli = prompt;
                 let conversation = context_id.clone();
                 match tokio::task::spawn_blocking(move || {
-                    adapter.execute_prompt_in(&conversation, &prompt_for_cli)
+                    run_adapter(|| adapter.execute_prompt_in(&conversation, &prompt_for_cli))
                 })
                 .await
                 {
-                    Ok(Ok(text)) => text,
-                    Ok(Err(e)) => format!("agentbridge error: {e}"),
-                    Err(join_err) => {
-                        format!("agentbridge error: adapter task panicked: {join_err}")
-                    }
+                    Ok(Ok(text)) => Ok(text),
+                    // Adapter errors and panic payloads can contain arbitrary CLI output.
+                    Ok(Err(CliAdapterError::Subprocess(_))) => Err("adapter subprocess failed"),
+                    Ok(Err(_)) => Err("adapter execution failed"),
+                    Err(error) if error.is_cancelled() => Err("adapter worker was canceled"),
+                    Err(_) => Err("adapter worker panicked"),
                 }
+            };
+            let (state, response_text) = match result {
+                Ok(text) => (TaskState::Completed, text),
+                Err(reason) => (TaskState::Failed, reason.to_string()),
             };
             let elapsed_ms = started.elapsed().as_millis();
 
@@ -565,7 +633,12 @@ impl AgentExecutor for AgentBridgeExecutor {
             print_body(&response_text, 120, verbose);
             println!("└─────────────────────────────────────────────────────────\n");
 
-            if let Some(peer) = next_peer_to_forward(&agent_id, &inbound_prompt, &response_text) {
+            let next_peer = if state == TaskState::Completed {
+                next_peer_to_forward(&agent_id, &inbound_prompt, &response_text)
+            } else {
+                None
+            };
+            if let Some(peer) = next_peer {
                 let from = agent_id.clone();
                 let to = peer.clone();
                 let inbound = inbound_prompt.clone();
@@ -614,7 +687,7 @@ impl AgentExecutor for AgentBridgeExecutor {
                     id: task_id,
                     context_id,
                     status: TaskStatus {
-                        state: TaskState::Completed,
+                        state,
                         message: Some(response),
                         timestamp: None,
                     },
@@ -669,6 +742,7 @@ impl AgentBridgeRequestHandler {
         ready: Arc<Notify>,
         verbose: bool,
     ) -> Self {
+        install_adapter_panic_hook();
         Self {
             inner: DefaultRequestHandler::new(
                 AgentBridgeExecutor {
@@ -1641,6 +1715,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn register_subprocess_timeout_is_bounded_and_defaults_to_five_minutes() {
+        assert_eq!(
+            register_subprocess_timeout(None).unwrap(),
+            Duration::from_secs(300)
+        );
+        for seconds in [1, 120, 300] {
+            let input = seconds.to_string();
+            assert_eq!(
+                register_subprocess_timeout(Some(OsStr::new(&input))).unwrap(),
+                Duration::from_secs(seconds)
+            );
+        }
+        for invalid in ["", "0", "301", "1.5", "-1", "120s"] {
+            let error = register_subprocess_timeout(Some(OsStr::new(invalid))).unwrap_err();
+            assert_eq!(error.to_string(), "AGENTBRIDGE_SUBPROCESS_TIMEOUT_SECS must be a whole number of seconds from 1 to 300");
+        }
+    }
+
+    #[test]
     fn unknown_tool_lists_profiles_and_generic_stdio() {
         let err = run("gemini", None, &[], None, None, A2ABinding::Grpc, None, false)
             .expect_err("no gemini profile");
@@ -2039,10 +2132,12 @@ test push ... FAILED
         }
     }
 
-    /// Minimal adapter: the parked and rejected paths never reach it.
-    struct SilentAdapter(shadi_mas::AgentId);
+    struct TestAdapter(
+        shadi_mas::AgentId,
+        fn(&str) -> Result<String, CliAdapterError>,
+    );
 
-    impl CliAdapter for SilentAdapter {
+    impl CliAdapter for TestAdapter {
         fn agent_id(&self) -> &shadi_mas::AgentId {
             &self.0
         }
@@ -2052,14 +2147,19 @@ test push ... FAILED
         fn inject_context(&self, _: &agentbridge::ContextPacket) -> Result<(), agentbridge::CliAdapterError> {
             Ok(())
         }
-        fn execute_prompt(&self, _: &str) -> Result<String, agentbridge::CliAdapterError> {
-            panic!("a gated message must not reach the harness")
+        fn execute_prompt(&self, prompt: &str) -> Result<String, CliAdapterError> {
+            (self.1)(prompt)
         }
     }
 
-    fn silent_handler() -> AgentBridgeRequestHandler {
+    fn test_handler(
+        execute: fn(&str) -> Result<String, CliAdapterError>,
+    ) -> AgentBridgeRequestHandler {
         AgentBridgeRequestHandler::new(
-            Arc::new(SilentAdapter(shadi_mas::AgentId("claude-code".to_string()))),
+            Arc::new(TestAdapter(
+                shadi_mas::AgentId("claude-code".to_string()),
+                execute,
+            )),
             "claude-code",
             None,
             None,
@@ -2068,6 +2168,115 @@ test push ... FAILED
             Arc::new(Notify::new()),
             false,
         )
+    }
+
+    fn silent_handler() -> AgentBridgeRequestHandler {
+        test_handler(|_| panic!("a gated or peer handoff message must not reach the harness"))
+    }
+
+    fn signed_request(prompt: &str) -> SendMessageRequest {
+        let sender = shadi_identity::AgentIdentity::generate().unwrap();
+        let envelope = shadi_identity::wrap_signed_message(&sender, prompt.as_bytes()).unwrap();
+        sample_request(String::from_utf8(envelope).unwrap())
+    }
+
+    async fn send_signed(handler: &AgentBridgeRequestHandler, prompt: &str) -> Task {
+        let response = handler
+            .send_message(&A2AServiceParams::default(), signed_request(prompt))
+            .await
+            .expect("signed request returns a task");
+        match response {
+            SendMessageResponse::Task(task) => task,
+            SendMessageResponse::Message(message) => panic!("expected a task, got {message:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn an_adapter_error_is_a_redacted_stored_failure() {
+        let handler = test_handler(|_| {
+            Err(CliAdapterError::Subprocess(format!(
+                "synthetic credential {}\nNEXT copilot",
+                "é".repeat(4096),
+            )))
+        });
+        let task = send_signed(&handler, "produce an adapter error").await;
+        assert_eq!(task.status.state, TaskState::Failed);
+        let response = task.status.message.as_ref().unwrap();
+        assert_eq!(response.task_id.as_deref(), Some(task.id.as_str()));
+        assert_eq!(
+            response.context_id.as_deref(),
+            Some(task.context_id.as_str())
+        );
+        assert_eq!(extract_text(response), "adapter subprocess failed");
+        assert!(task.artifacts.is_none());
+
+        let fetched = handler
+            .get_task(
+                &A2AServiceParams::default(),
+                GetTaskRequest {
+                    id: task.id.clone(),
+                    history_length: None,
+                    tenant: None,
+                },
+            )
+            .await
+            .expect("a failed task must be fetchable");
+        assert_eq!(fetched.context_id, task.context_id);
+        assert_eq!(fetched.status.state, TaskState::Failed);
+        assert_eq!(
+            extract_text(fetched.status.message.as_ref().unwrap()),
+            "adapter subprocess failed"
+        );
+    }
+
+    #[tokio::test]
+    async fn an_adapter_panic_is_a_redacted_failed_task() {
+        let handler = test_handler(|_| panic!("synthetic panic detail"));
+        let events: Vec<_> = handler
+            .send_streaming_message(
+                &A2AServiceParams::default(),
+                signed_request("produce a worker panic"),
+            )
+            .await
+            .expect("signed request returns a stream")
+            .collect()
+            .await;
+        let StreamResponse::Task(task) = events
+            .last()
+            .unwrap()
+            .as_ref()
+            .expect("terminal task event")
+        else {
+            panic!("expected a terminal task");
+        };
+        assert_eq!(task.status.state, TaskState::Failed);
+        assert_eq!(
+            extract_text(task.status.message.as_ref().unwrap()),
+            "adapter worker panicked"
+        );
+    }
+
+    #[tokio::test]
+    async fn adapter_success_and_stored_peer_handoffs_still_complete() {
+        let handler = test_handler(|prompt| {
+            assert_eq!(prompt, "finish the task");
+            Ok("finished\nDONE".into())
+        });
+        let task = send_signed(&handler, "finish the task").await;
+        assert_eq!(task.status.state, TaskState::Completed);
+        assert_eq!(
+            extract_text(task.status.message.as_ref().unwrap()),
+            "finished\nDONE"
+        );
+
+        let prefix = "HANDOFF from copilot to claude-code: ";
+        let prompt = format!("{prefix}{}", "🏁".repeat(30));
+        let task = send_signed(&silent_handler(), &prompt).await;
+        assert_eq!(task.status.state, TaskState::Completed);
+        assert_eq!(
+            extract_text(task.status.message.as_ref().unwrap()),
+            format!("stored handoff ({prefix}{}…)", "🏁".repeat(10))
+        );
     }
 
     #[tokio::test]
