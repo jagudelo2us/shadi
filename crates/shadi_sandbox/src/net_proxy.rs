@@ -1,14 +1,13 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Userspace SOCKS5 proxy for dynamic DNS-name-based network enforcement.
+//! Userspace SOCKS5 and HTTP CONNECT proxy for network enforcement.
 //!
 //! ## Role in the enforcement chain
 //!
 //! The proxy is **the exit gate** — not optional middleware.  The kernel
-//! sandbox (Landlock on Linux, Seatbelt on macOS) is configured to allow
-//! outbound TCP to **only** `127.0.0.1:<proxy_port>`.  Every outbound TCP
-//! connection the child makes must therefore go through this proxy.
+//! sandbox (Landlock on Linux, Seatbelt on macOS) permits TCP connections to
+//! the proxy and any direct destinations allowed by the platform policy.
 //!
 //! ```text
 //!  ┌────────────────────────────────────────────────────────────────────┐
@@ -22,19 +21,17 @@
 //!  kernel forces all TCP here    DNS name checked here (pre-resolution)
 //! ```
 //!
-//! ## Why SOCKS5 instead of HTTP CONNECT
+//! ## Tunnel protocols
 //!
 //! HTTP CONNECT is only used for HTTPS tunnelling.  A plain
 //! `curl http://…` with `HTTP_PROXY` set sends a `GET` with an absolute URI
 //! — not CONNECT — so an HTTP-CONNECT-only proxy cannot gate it.  SOCKS5 is
 //! protocol-agnostic: it tunnels arbitrary TCP regardless of the application
-//! layer, making it the correct primitive for a universal enforcement gate.
+//! layer. HTTP CONNECT supports clients that require an HTTP proxy for TLS.
 //!
 //! 1. The proxy binds to `127.0.0.1:0` (OS picks a port).
-//! 2. The kernel sandbox allows outbound TCP solely to `127.0.0.1:<port>`.
-//!    Any direct `connect()` to any other address is rejected by the kernel —
-//!    even if the process ignores the proxy env vars.  The proxy is the only
-//!    exit.
+//! 2. The kernel sandbox permits the proxy port. Explicit loopback rules can
+//!    also permit direct connections. Linux matches TCP ports for all addresses.
 //! 3. The child uses SOCKS5 with `ATYP=0x03` (domain name).  The hostname is
 //!    delivered **before DNS resolution**, so the allowlist check operates on
 //!    DNS names — not on IPs.
@@ -57,20 +54,20 @@
 //!
 //! | Traffic type | Enforcement |
 //! |---|---|
-//! | TCP via SOCKS5-aware client (curl, reqwest, Python requests, …) | DNS-name allowlist ✓ |
-//! | TCP via raw `connect()` bypassing env vars | Kernel blocks it outright ✓ |
-//! | UDP (DNS over UDP, custom protocols) | **Not filtered** — Landlock ConnectTcp / Seatbelt `remote tcp` do not cover UDP |
+//! | TCP via SOCKS5-aware client (curl, reqwest, Python requests, …) | Host and optional port allowlist |
+//! | TCP via raw `connect()` bypassing env vars | Kernel denies connections outside its rules |
+//! | UDP (DNS over UDP, custom protocols) | Outside the scope of Landlock TCP rules |
 //!
 //! ## Platform notes
 //!
 //! | Platform | Kernel channel enforcement | DNS-name filtering |
 //! |---|---|---|
-//! | Linux ≥ 5.19 | Landlock `ConnectTcp` to proxy port | Proxy allowlist ✓ |
+//! | Linux with Landlock ABI ≥ 4 | Landlock `ConnectTcp` filters by port | Proxy allowlist ✓ |
 //! | macOS | Seatbelt `(remote tcp "localhost:<port>")` | Proxy allowlist ✓ |
 //! | Windows | **No unprivileged kernel equivalent** (WFP requires admin); proxy env vars only | Proxy allowlist, bypassable |
 
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{Arc, RwLock};
 use std::thread;
 
@@ -101,39 +98,81 @@ impl NetAllowlist {
         self.0.read().map(|g| g.clone()).unwrap_or_default()
     }
 
-    /// Check whether `host` (without port) is permitted by the current list.
+    /// Check whether `host` is permitted by a rule with no port restriction.
     ///
     /// Matching is case-insensitive.  A single `*` entry allows everything.
     pub fn is_allowed(&self, host: &str) -> bool {
-        let guard = match self.0.read() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        is_host_allowed(host, &guard)
+        self.0
+            .read()
+            .is_ok_and(|list| is_host_allowed(host, None, &list))
     }
 
-    /// Check whether a literal `ip` is permitted by the current list.
+    /// Check whether a literal `ip` is permitted by a rule with no port restriction.
     ///
     /// Unlike [`Self::is_allowed`] this also matches an allowlisted hostname
     /// that resolves to `ip`, so it can perform DNS lookups.
     pub fn is_ip_allowed(&self, ip: &str) -> bool {
-        let guard = match self.0.read() {
-            Ok(g) => g,
-            Err(_) => return false,
-        };
-        is_ip_allowed(ip, &guard)
+        self.0
+            .read()
+            .is_ok_and(|list| is_ip_allowed(ip, None, &list))
+    }
+
+    /// Check a SOCKS5 destination against the current host and port rules.
+    fn allows_request(&self, request: &Socks5Connect) -> bool {
+        self.0.read().is_ok_and(|list| {
+            let port = Some(request.port);
+            if request.is_resolved_ip {
+                is_ip_allowed(&request.host, port, &list)
+            } else {
+                is_host_allowed(&request.host, port, &list)
+            }
+        })
     }
 }
 
-fn is_host_allowed(host: &str, list: &[String]) -> bool {
+// A bare IPv6 literal is always a host-only rule. IPv6 with a port requires brackets.
+fn rule_host(pattern: &str, port: Option<u16>) -> Option<&str> {
+    let pattern = pattern.trim();
+    let (host, rule_port) = if let Some(rest) = pattern.strip_prefix('[') {
+        let (host, suffix) = rest.split_once(']')?;
+        host.parse::<Ipv6Addr>().ok()?;
+        let rule_port = if suffix.is_empty() {
+            None
+        } else {
+            Some(suffix.strip_prefix(':')?)
+        };
+        (host, rule_port)
+    } else if pattern.parse::<Ipv6Addr>().is_ok() {
+        (pattern, None)
+    } else if let Some((host, rule_port)) = pattern.split_once(':') {
+        (host, Some(rule_port))
+    } else {
+        (pattern, None)
+    };
+    if let Some(rule_port) = rule_port {
+        let rule_port = rule_port.parse::<u16>().ok()?;
+        if rule_port == 0 || Some(rule_port) != port {
+            return None;
+        }
+    }
+    (!host.is_empty()).then_some(host)
+}
+
+fn is_host_allowed(host: &str, port: Option<u16>, list: &[String]) -> bool {
     let host_lc = host.to_ascii_lowercase();
-    for pattern in list {
-        let p = pattern.trim().to_ascii_lowercase();
+    let host_ip = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>()
+        .ok();
+    for pattern in list.iter().filter_map(|pattern| rule_host(pattern, port)) {
+        let p = pattern.to_ascii_lowercase();
         if p == "*" {
             return true;
         }
         // Exact match (covers literal IPs and exact hostnames).
-        if p == host_lc {
+        if p == host_lc || host_ip.is_some_and(|ip| p.parse::<IpAddr>().ok() == Some(ip)) {
             return true;
         }
         // Wildcard prefix: *.example.com matches sub.example.com but NOT example.com (apex).
@@ -158,28 +197,22 @@ fn is_host_allowed(host: &str, list: &[String]) -> bool {
 /// Note: the DNS lookups happen on the proxy thread serving this connection,
 /// so they add latency only when the client sent an IP.  They are not cached;
 /// TTL handling is left to the OS resolver.
-fn is_ip_allowed(ip_str: &str, list: &[String]) -> bool {
-    use std::net::ToSocketAddrs;
-
+fn is_ip_allowed(ip_str: &str, port: Option<u16>, list: &[String]) -> bool {
     // Fast path: literal IP match.
-    if is_host_allowed(ip_str, list) {
+    if is_host_allowed(ip_str, port, list) {
         return true;
     }
 
     // Parse the incoming IP once.
-    let incoming: std::net::IpAddr = match ip_str.parse() {
+    let incoming: IpAddr = match ip_str.parse() {
         Ok(a) => a,
         Err(_) => return false,
     };
 
     // For each hostname in the allowlist, resolve and compare.
-    for pattern in list {
-        let p = pattern.trim();
-        if p == "*" {
-            return true;
-        }
+    for p in list.iter().filter_map(|pattern| rule_host(pattern, port)) {
         // Skip entries that are already IPs — handled by the fast path above.
-        if p.parse::<std::net::IpAddr>().is_ok() {
+        if p.parse::<IpAddr>().is_ok() {
             continue;
         }
         // Skip wildcard patterns — they cannot be resolved to a fixed IP set.
@@ -258,9 +291,7 @@ impl NetProxy {
                 }
             }
         }
-        Err(last_err.unwrap_or_else(|| {
-            std::io::Error::other("net proxy restart failed to rebind")
-        }))
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("net proxy restart failed to rebind")))
     }
 
     fn bind_and_start(port: u16, allowlist: NetAllowlist) -> std::io::Result<Self> {
@@ -276,12 +307,74 @@ impl NetProxy {
             })?;
 
         debug!("net proxy listening on 127.0.0.1:{}", port);
-        Ok(Self { port, stop, thread: handle })
+        Ok(Self {
+            port,
+            stop,
+            thread: handle,
+        })
     }
 
     /// The TCP port on loopback that the proxy listens on.
     pub fn port(&self) -> u16 {
         self.port
+    }
+
+    /// Whether the proxy accept loop is still running.
+    pub fn is_running(&self) -> bool {
+        !self.thread.is_finished()
+    }
+
+    /// Add a mandatory TCP connect ruleset to a Linux launch. This layer
+    /// remains enforced even if the platform sandbox downgrades its ABI.
+    #[cfg(target_os = "linux")]
+    pub fn require_linux_tcp_rules(
+        &self,
+        command: &mut std::process::Command,
+        policy: &crate::SandboxPolicy,
+    ) -> Result<(), String> {
+        use landlock::{
+            AccessNet, CompatLevel, Compatible, NetPort, Ruleset, RulesetAttr, RulesetCreatedAttr,
+            RulesetStatus,
+        };
+        use std::os::unix::process::CommandExt;
+
+        if !policy.net_blocked() || policy.net_proxy_port() != Some(self.port) {
+            return Err("the sandbox policy must block network and use this proxy port".into());
+        }
+        let connect = AccessNet::ConnectTcp;
+        let mut ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::HardRequirement)
+            .handle_access(connect)
+            .and_then(|ruleset| ruleset.create())
+            .and_then(|ruleset| ruleset.add_rule(NetPort::new(self.port, connect)))
+            .map_err(|err| format!("Landlock TCP enforcement requires ABI 4 or newer: {err}"))?;
+        for allowed in policy
+            .kernel_net_ports()?
+            .into_iter()
+            .filter(|rule| rule.loopback)
+        {
+            ruleset = ruleset
+                .add_rule(NetPort::new(allowed.port, connect))
+                .map_err(|err| {
+                    format!("could not permit local TCP port {}: {err}", allowed.port)
+                })?;
+        }
+
+        // SAFETY: The child only duplicates the ruleset fd and applies it
+        // via prctl/landlock_restrict_self before exec.
+        unsafe {
+            command.pre_exec(move || {
+                let status = ruleset
+                    .try_clone()?
+                    .restrict_self()
+                    .map_err(std::io::Error::other)?;
+                if status.ruleset != RulesetStatus::FullyEnforced {
+                    return Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied));
+                }
+                Ok(())
+            });
+        }
+        Ok(())
     }
 
     /// Build the value to inject as `ALL_PROXY` / `all_proxy`.
@@ -505,67 +598,155 @@ pub fn parse_socks5_connect<R: Read>(stream: &mut R) -> Result<Socks5Connect, So
     parse_socks5_request(stream)
 }
 
-fn handle_connection(mut stream: TcpStream, allowlist: NetAllowlist) {
-    stream.set_read_timeout(Some(std::time::Duration::from_secs(30))).ok();
-    stream.set_write_timeout(Some(std::time::Duration::from_secs(30))).ok();
-
-    match parse_socks5_greeting(&mut stream) {
+fn read_socks_request(stream: &mut TcpStream) -> Option<Socks5Connect> {
+    match parse_socks5_greeting(stream) {
         Ok(()) => {
             if stream.write_all(&[5, 0x00]).is_err() || stream.flush().is_err() {
-                return;
+                return None;
             }
         }
         Err(Socks5ParseError::NoAcceptableAuth) => {
             let _ = stream.write_all(&[5, 0xFF]);
-            return;
+            return None;
         }
-        Err(_) => return,
+        Err(_) => return None,
     }
-
-    let request = match parse_socks5_request(&mut stream) {
-        Ok(request) => request,
+    match parse_socks5_request(stream) {
+        Ok(request) => Some(request),
         Err(Socks5ParseError::CommandNotSupported) => {
             let _ = stream.write_all(&[5, 7, 0, 1, 0, 0, 0, 0, 0, 0]);
-            return;
+            None
         }
-        Err(_) => return,
+        Err(_) => None,
+    }
+}
+
+fn read_http_connect(stream: &mut impl Read) -> Option<Socks5Connect> {
+    // Consume the header only, so pipelined tunnel bytes remain in the socket.
+    const HEADER_LIMIT: usize = 4096;
+    let mut header = Vec::new();
+    let start = std::time::Instant::now();
+    while !header.ends_with(b"\r\n\r\n") {
+        if header.len() >= HEADER_LIMIT || start.elapsed().as_secs() >= 5 {
+            return None;
+        }
+        let mut byte = [0];
+        stream.read_exact(&mut byte).ok()?;
+        header.push(byte[0]);
+    }
+    let (line, _) = std::str::from_utf8(&header).ok()?.split_once("\r\n")?;
+    let mut fields = line.split_ascii_whitespace();
+    if fields.next()? != "CONNECT" {
+        return None;
+    }
+    let authority = fields.next()?;
+    if !matches!(fields.next()?, "HTTP/1.0" | "HTTP/1.1") || fields.next().is_some() {
+        return None;
+    }
+    let (host, port) = authority.rsplit_once(':')?;
+    let host = if let Some(host) = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+    {
+        host.parse::<Ipv6Addr>().ok()?;
+        host
+    } else {
+        if host.is_empty()
+            || !host
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'-'))
+        {
+            return None;
+        }
+        host
+    };
+    let port = port.parse::<u16>().ok().filter(|port| *port != 0)?;
+    Some(Socks5Connect {
+        host: host.to_owned(),
+        port,
+        is_resolved_ip: host.parse::<IpAddr>().is_ok(),
+    })
+}
+
+fn handle_connection(mut stream: TcpStream, allowlist: NetAllowlist) {
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(30)))
+        .ok();
+    let mut first = [0];
+    if stream.peek(&mut first).ok() != Some(1) {
+        return;
+    }
+    let http = first[0] == b'C';
+    let request = if http {
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .ok();
+        match read_http_connect(&mut stream) {
+            Some(request) => request,
+            None => {
+                let _ = stream.write_all(b"HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+                return;
+            }
+        }
+    } else {
+        let Some(request) = read_socks_request(&mut stream) else {
+            return;
+        };
+        request
     };
 
-    let host = request.host;
+    let host = &request.host;
     let port = request.port;
-    let is_resolved_ip = request.is_resolved_ip;
+    let atyp_label = if request.is_resolved_ip {
+        "ip"
+    } else {
+        "hostname"
+    };
 
     // --- Policy check ---
-    let (allowed, atyp_label) = {
-        let guard = allowlist.0.read().unwrap_or_else(|e| e.into_inner());
-        if is_resolved_ip {
-            (is_ip_allowed(&host, &guard), "ip")
+    if !allowlist.allows_request(&request) {
+        warn!(
+            "net proxy: BLOCKED {} {}:{} — not in allowlist",
+            atyp_label, host, port
+        );
+        let reply: &[u8] = if http {
+            b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
         } else {
-            (is_host_allowed(&host, &guard), "hostname")
-        }
-    };
-    if !allowed {
-        warn!("net proxy: BLOCKED {} {}:{} — not in allowlist", atyp_label, host, port);
-        // REP=0x02 (connection not allowed by ruleset)
-        let _ = stream.write_all(&[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]);
+            &[5, 2, 0, 1, 0, 0, 0, 0, 0, 0]
+        };
+        let _ = stream.write_all(reply);
         return;
     }
     debug!("net proxy: ALLOWED {} {}:{}", atyp_label, host, port);
 
     // --- Connect upstream ---
-    let upstream = match TcpStream::connect((&*host, port)) {
+    let upstream = match TcpStream::connect((host.as_str(), port)) {
         Ok(s) => s,
         Err(e) => {
-            warn!("net proxy: upstream connect to {}:{} failed: {}", host, port, e);
-            // REP=0x04 (host unreachable)
-            let _ = stream.write_all(&[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]);
+            warn!(
+                "net proxy: upstream connect to {}:{} failed: {}",
+                host, port, e
+            );
+            let reply: &[u8] = if http {
+                b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n"
+            } else {
+                &[5, 4, 0, 1, 0, 0, 0, 0, 0, 0]
+            };
+            let _ = stream.write_all(reply);
             return;
         }
     };
 
     // --- Success reply ---
-    // BND.ADDR = 0.0.0.0, BND.PORT = 0 (we don't expose our local bind address)
-    if stream.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).is_err() || stream.flush().is_err() {
+    let reply: &[u8] = if http {
+        b"HTTP/1.1 200 Connection Established\r\n\r\n"
+    } else {
+        &[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]
+    };
+    if stream.write_all(reply).is_err() || stream.flush().is_err() {
         return;
     }
 
@@ -640,36 +821,119 @@ mod tests {
     use super::*;
 
     #[test]
+    fn http_connect_preserves_tunnel_bytes_and_checks_authority() {
+        let mut request = &b"CONNECT [::1]:443 HTTP/1.1\r\nHost: [::1]:443\r\n\r\npayload"[..];
+        let parsed = read_http_connect(&mut request).unwrap();
+        assert_eq!(parsed.host, "::1");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(request, b"payload");
+        for authority in [
+            "example.com",
+            "user@example.com:443",
+            "example.com:0",
+            "::1:443",
+        ] {
+            let request = format!("CONNECT {authority} HTTP/1.1\r\n\r\n");
+            assert!(read_http_connect(&mut request.as_bytes()).is_none());
+        }
+    }
+
+    #[test]
+    fn http_connect_uses_the_same_destination_allowlist() {
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = upstream.local_addr().unwrap().port();
+        let proxy = NetProxy::start(NetAllowlist::new(vec![format!("127.0.0.1:{port}")])).unwrap();
+        let mut denied = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        let wrong_port = if port == u16::MAX { port - 1 } else { port + 1 };
+        write!(denied, "CONNECT 127.0.0.1:{wrong_port} HTTP/1.1\r\n\r\n").unwrap();
+        let mut error = String::new();
+        denied.read_to_string(&mut error).unwrap();
+        assert!(error.starts_with("HTTP/1.1 403"));
+        let mut allowed = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        allowed
+            .set_read_timeout(Some(std::time::Duration::from_secs(2)))
+            .unwrap();
+        write!(allowed, "CONNECT 127.0.0.1:{port} HTTP/1.1\r\n\r\n").unwrap();
+        let mut response = [0; b"HTTP/1.1 200 Connection Established\r\n\r\n".len()];
+        allowed.read_exact(&mut response).unwrap();
+        assert_eq!(&response, b"HTTP/1.1 200 Connection Established\r\n\r\n");
+    }
+
+    #[test]
     fn is_host_allowed_exact() {
-        assert!(is_host_allowed("api.openai.com", &["api.openai.com".into()]));
-        assert!(!is_host_allowed("evil.com", &["api.openai.com".into()]));
+        let list = NetAllowlist::new(vec!["api.openai.com".into()]);
+        assert!(list.is_allowed("api.openai.com"));
+        assert!(!list.is_allowed("evil.com"));
     }
 
     #[test]
     fn is_host_allowed_wildcard_prefix() {
-        let list = vec!["*.openai.com".into()];
-        assert!(is_host_allowed("api.openai.com", &list));
-        assert!(is_host_allowed("chat.openai.com", &list));
-        assert!(!is_host_allowed("openai.com", &list));  // apex excluded
-        assert!(!is_host_allowed("evilopenai.com", &list));
+        let list = NetAllowlist::new(vec!["*.openai.com".into()]);
+        assert!(list.is_allowed("api.openai.com"));
+        assert!(list.is_allowed("chat.openai.com"));
+        assert!(!list.is_allowed("openai.com"));
+        assert!(!list.is_allowed("evilopenai.com"));
     }
 
     #[test]
     fn is_host_allowed_star_allows_all() {
-        let list = vec!["*".into()];
-        assert!(is_host_allowed("anything.example.com", &list));
+        let list = NetAllowlist::new(vec!["*".into()]);
+        assert!(list.is_allowed("anything.example.com"));
     }
 
     #[test]
     fn is_host_allowed_case_insensitive() {
-        let list = vec!["API.OpenAI.com".into()];
-        assert!(is_host_allowed("api.openai.com", &list));
+        let list = NetAllowlist::new(vec!["API.OpenAI.com".into()]);
+        assert!(list.is_allowed("api.openai.com"));
     }
 
     #[test]
     fn is_host_allowed_empty_list_blocks_all() {
-        assert!(!is_host_allowed("api.openai.com", &[]));
         assert!(!NetAllowlist::new(vec![]).is_allowed("api.openai.com"));
+    }
+
+    #[test]
+    fn port_rules_match_exact_hosts_and_wildcards() {
+        let rules = vec![" Api.Example.com:443 ".into(), "*.example.net:8443".into()];
+        assert!(is_host_allowed("api.example.com", Some(443), &rules));
+        assert!(!is_host_allowed("api.example.com", Some(80), &rules));
+        assert!(!is_host_allowed("api.example.com", None, &rules));
+        assert!(is_host_allowed("a.example.net", Some(8443), &rules));
+        assert!(!is_host_allowed("a.example.net", Some(443), &rules));
+        assert!(!is_host_allowed("example.net", Some(8443), &rules));
+        assert!(is_host_allowed("any.example", Some(443), &["*:443".into()]));
+        assert!(!is_host_allowed("any.example", Some(80), &["*:443".into()]));
+        for rule in [
+            "any.example:",
+            "any.example:0",
+            "any.example:65536",
+            "any.example:bad",
+        ] {
+            assert!(!is_host_allowed("any.example", Some(443), &[rule.into()]));
+        }
+    }
+
+    #[test]
+    fn ipv6_rules_accept_legacy_literals_and_require_brackets_for_ports() {
+        let legacy = NetAllowlist::new(vec!["2001:0DB8:0:0:0:0:0:443".into(), "[::1]".into()]);
+        assert!(legacy.is_ip_allowed("2001:db8::443"));
+        assert!(legacy.is_ip_allowed("::1"));
+        assert!(legacy.is_allowed("[::1]"));
+        assert!(!legacy.is_ip_allowed("2001:db8::"));
+
+        let rules = vec!["[2001:0DB8::1]:443".into(), "127.0.0.1:8443".into()];
+        assert!(is_ip_allowed("2001:db8::1", Some(443), &rules));
+        assert!(!is_ip_allowed("2001:db8::1", Some(80), &rules));
+        assert!(is_ip_allowed("127.0.0.1", Some(8443), &rules));
+        assert!(!is_ip_allowed("127.0.0.1", Some(443), &rules));
+    }
+
+    #[test]
+    fn client_resolved_ip_requires_the_hostname_rules_port() {
+        // Use the system's loopback name to exercise DNS matching locally.
+        let rules = vec!["localhost:8443".into()];
+        assert!(is_ip_allowed("127.0.0.1", Some(8443), &rules));
+        assert!(!is_ip_allowed("127.0.0.1", Some(443), &rules));
     }
 
     fn socks5_ipv4_frame(ip: [u8; 4], port: u16) -> Vec<u8> {
@@ -782,64 +1046,35 @@ mod tests {
         assert!(al.is_allowed("b.example.com"));
     }
 
-    /// Do a SOCKS5 no-auth handshake + CONNECT to host:port.
-    /// Returns the negotiated stream ready for tunnelled bytes.
-    fn socks5_connect(proxy_port: u16, host: &str, port: u16) -> std::io::Result<std::net::TcpStream> {
-        use std::io::{Read, Write};
-        let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{proxy_port}"))?;
-        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
-        // Auth negotiation: VER=5 NMETHODS=1 METHOD=0x00
-        s.write_all(&[5, 1, 0])?;
-        s.flush()?;
-        let mut resp = [0u8; 2];
-        s.read_exact(&mut resp)?;
-        assert_eq!(resp, [5, 0], "unexpected auth response");
-        // Request: VER=5 CMD=1(CONNECT) RSV=0 ATYP=0x03 len name port
-        let name = host.as_bytes();
-        let mut req = vec![5u8, 1, 0, 3, name.len() as u8];
-        req.extend_from_slice(name);
-        req.extend_from_slice(&port.to_be_bytes());
-        s.write_all(&req)?;
-        s.flush()?;
-        // Read 10-byte reply
+    fn socks5_exchange(proxy: &NetProxy, frame: &[u8]) -> (TcpStream, u8) {
+        let mut stream = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .unwrap();
+        stream.write_all(&frame[..3]).unwrap();
+        let mut auth = [0u8; 2];
+        stream.read_exact(&mut auth).unwrap();
+        assert_eq!(auth, [5, 0]);
+        stream.write_all(&frame[3..]).unwrap();
         let mut reply = [0u8; 10];
-        s.read_exact(&mut reply)?;
-        assert_eq!(reply[0], 5, "unexpected SOCKS5 version in reply");
-        Ok(s)
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(reply[0], 5);
+        (stream, reply[1])
     }
 
     #[test]
     fn proxy_blocks_host_not_in_allowlist() {
         let _guard = lock_proxy_ports();
-        let al = NetAllowlist::new(vec![]);  // block everything
-        let proxy = NetProxy::start(al).unwrap();
-
-        let mut s = std::net::TcpStream::connect(format!("127.0.0.1:{}", proxy.port())).unwrap();
-        s.set_read_timeout(Some(std::time::Duration::from_secs(5))).ok();
-        // Send SOCKS5 negotiation
-        s.write_all(&[5, 1, 0]).unwrap();
-        s.flush().unwrap();
-        let mut auth = [0u8; 2];
-        s.read_exact(&mut auth).unwrap();
-        assert_eq!(auth, [5, 0]);
-        // CONNECT evil.example.com:443
-        let name = b"evil.example.com";
-        let mut req = vec![5u8, 1, 0, 3, name.len() as u8];
-        req.extend_from_slice(name);
-        req.extend_from_slice(&443u16.to_be_bytes());
-        s.write_all(&req).unwrap();
-        s.flush().unwrap();
-        let mut reply = [0u8; 10];
-        s.read_exact(&mut reply).unwrap();
-        assert_eq!(reply[0], 5, "SOCKS5 version");
-        assert_eq!(reply[1], 2, "expected REP=0x02 (not allowed by ruleset)");
+        let proxy = NetProxy::start(NetAllowlist::new(vec![])).unwrap();
+        let (_, reply) = socks5_exchange(&proxy, &socks5_domain_frame("evil.example.com", 443));
+        assert_eq!(reply, 2, "expected REP=0x02 (not allowed by ruleset)");
     }
 
     #[test]
     fn proxy_allows_host_in_allowlist() {
         use std::io::{Read, Write};
 
-        // Start a dummy TCP echo server as the "upstream".
+        let _guard = lock_proxy_ports();
         let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
         let upstream_port = upstream.local_addr().unwrap().port();
         std::thread::spawn(move || {
@@ -848,17 +1083,88 @@ mod tests {
             }
         });
 
-        // Binds an ephemeral port like the restart test, so it has to take
-        // the same lock: this is the sibling that can be handed the port
-        // restart just released (agntcy/shadi#204).
-        let _guard = lock_proxy_ports();
         let al = NetAllowlist::new(vec!["127.0.0.1".into()]);
         let proxy = NetProxy::start(al).unwrap();
 
-        let mut tunnel = socks5_connect(proxy.port(), "127.0.0.1", upstream_port).unwrap();
+        let (mut tunnel, reply) =
+            socks5_exchange(&proxy, &socks5_domain_frame("127.0.0.1", upstream_port));
+        assert_eq!(reply, 0);
         let mut buf = [0u8; 5];
         tunnel.read_exact(&mut buf).unwrap();
         assert_eq!(&buf, b"hello");
+    }
+
+    #[test]
+    fn proxy_enforces_port_for_domain_and_ipv4_frames() {
+        let _guard = lock_proxy_ports();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        let allowed = upstream.local_addr().unwrap().port();
+        let denied = other.local_addr().unwrap().port();
+        let proxy =
+            NetProxy::start(NetAllowlist::new(vec![format!("127.0.0.1:{allowed}")])).unwrap();
+
+        for frame in [
+            socks5_domain_frame("127.0.0.1", allowed),
+            socks5_ipv4_frame([127, 0, 0, 1], allowed),
+        ] {
+            assert_eq!(socks5_exchange(&proxy, &frame).1, 0);
+        }
+        for frame in [
+            socks5_domain_frame("127.0.0.1", denied),
+            socks5_ipv4_frame([127, 0, 0, 1], denied),
+        ] {
+            assert_eq!(socks5_exchange(&proxy, &frame).1, 2);
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn required_linux_rules_enforce_tcp_ports() {
+        use std::process::Command;
+
+        const PROBE: &str = "SHADI_TEST_PROXY_PORTS";
+        if let Ok(ports) = std::env::var(PROBE) {
+            let mut ports = ports.split(',').map(|port| port.parse::<u16>().unwrap());
+            for permitted in ports.by_ref().take(2) {
+                TcpStream::connect(("127.0.0.1", permitted)).unwrap();
+            }
+            let denied = TcpStream::connect(("127.0.0.1", ports.next().unwrap())).unwrap_err();
+            assert_eq!(denied.kind(), std::io::ErrorKind::PermissionDenied);
+            return;
+        }
+
+        let _guard = lock_proxy_ports();
+        let proxy = NetProxy::start(NetAllowlist::new(vec![])).unwrap();
+        let local_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let local = local_listener.local_addr().unwrap();
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let policy = crate::SandboxPolicy::new()
+            .block_network(true)
+            .with_net_proxy_port(proxy.port())
+            .allow_network_destination(local.to_string())
+            .allow_network_destination(format!("example.test:{upstream_port}"));
+
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "net_proxy::tests::required_linux_rules_enforce_tcp_ports",
+            ])
+            .env(
+                PROBE,
+                format!("{},{},{upstream_port}", proxy.port(), local.port()),
+            );
+        proxy
+            .require_linux_tcp_rules(&mut command, &policy)
+            .unwrap();
+        let output = command.output().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
     }
 
     #[test]

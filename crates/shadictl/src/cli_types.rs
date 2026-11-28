@@ -3,6 +3,7 @@ use super::*;
 #[derive(Parser, Debug)]
 #[command(name = "shadi")]
 #[command(about = "Secure Host Agentic AI Dynamic Instantiation")]
+#[command(after_help = "Set SHADI_REQUIRE_NET_PROXY=1 on a sandbox launch to require a running SOCKS5 proxy and kernel TCP filtering under --net-block.")]
 pub(crate) struct Cli {
     #[arg(long = "profile", value_enum, value_name = "PROFILE")]
     pub(crate) profile: Option<LauncherProfile>,
