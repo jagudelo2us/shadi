@@ -82,6 +82,11 @@ NET_ALLOW_FLAGS=(
   --net-allow "$COPILOT_LISTEN_2"
 )
 
+PLATFORM_READ_FLAGS=()
+for platform_path in /opt/homebrew /Library; do
+  [ -e "$platform_path" ] && PLATFORM_READ_FLAGS+=(--read "$platform_path")
+done
+
 register_one() {
   local id="$1" listen="$2"
   env -u SLIM_ENDPOINT \
@@ -90,7 +95,7 @@ register_one() {
     AGENTBRIDGE_PROFILES_DIR="$PROFILES" PYTHONDONTWRITEBYTECODE=1 \
     "$BIN" --net-block "${NET_ALLOW_FLAGS[@]}" \
     --read "$SHADI_TMP_DIR" --write "$SHADI_TMP_DIR" \
-    --read "$PWD" --read "$HOME" --read /usr --read /opt/homebrew --read /Library \
+    --read "$PWD" --read "$HOME" --read /usr "${PLATFORM_READ_FLAGS[@]}" \
     --read "$(dirname "$AB")" --read "$(dirname "$BIN")" -- \
     "$AB" register --tool "$id" --command "$WS" --a2a-listen "$listen" \
     --a2a-binding "$TRANSPORT" \

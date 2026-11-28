@@ -1,15 +1,12 @@
 #!/usr/bin/env bash
 # Round-robin Rust collaboration (see collab-rust.md).
 #
-# Coding-agent CLIs (claude-code, copilot, codex, cursor-agent, goose) write a
+# Codex and Claude write a
 # well-known Rust snippet. Each turn may add or change at most TWO lines of
 # code — the orchestrator enforces the cap even if an agent dumps a whole file.
 # The agent also chooses the next peer (NEXT <id> / DONE). Avatar starts the
 # first hop; the finishing listener dispatches that A2A handoff itself.
-# Override the set with COLLAB_AGENTS=goose,claude-code (comma-separated).
-# Goose uses the operator's existing Goose config; this script does not set a
-# model or provider. --net-allow includes cisco.com:443 and *.cisco.com:443. Extra
-# HOST:PORT entries: COLLAB_NET_ALLOW=host1:443,host2:443.
+# COLLAB_AGENTS selects participants. COLLAB_NET_ALLOW adds provider destinations.
 #
 # Problems (set PROBLEM=lru|fifo|both, default lru):
 #   lru   — Lru<K, V> cache (many stubs; typically ~20 two-line hops)
@@ -62,7 +59,13 @@ WS="$SHADI_TMP_DIR/workspace"; mkdir -p "$WS"
 if [ -n "${COLLAB_AGENTS:-}" ]; then
   IFS=',' read -r -a AGENTS <<<"$COLLAB_AGENTS"
 else
-  AGENTS=(claude-code copilot codex cursor-agent goose)
+  AGENTS=(codex claude-code)
+fi
+source docs/content/demos/live-demo-common.sh
+demo_preflight "${AGENTS[@]}" || exit 1
+if [ "${#AGENTS[@]}" -lt 2 ]; then
+  echo "Select at least two demo agents." >&2
+  exit 1
 fi
 PROBLEM="${PROBLEM:-lru}"
 MAX_CYCLES="${MAX_CYCLES:-8}"
@@ -75,6 +78,13 @@ step "watch live:  bash docs/content/demos/watch-collab-demo.sh"
 step "transport: $TRANSPORT"
 
 NODE_PID=""
+REGISTER_PIDS=()
+cleanup() {
+  demo_stop_processes "${REGISTER_PIDS[@]}" ${NODE_PID:+"$NODE_PID"}
+}
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
 if ! unicast_transport; then
   step "starting SLIM node..."
   "$BIN" slim start-node >"$LOG/node.log" 2>&1 &
@@ -83,31 +93,12 @@ if ! unicast_transport; then
 fi
 
 step "registering ${#AGENTS[@]} agentbridge adapters..."
-REGISTER_PIDS=()
-# Copilot/Codex inherit TMPDIR; pin it to the writable demo tree.
 export TMPDIR="$SHADI_TMP_DIR"
-# HOME stays read-only. These CLI state dirs need write for token refresh
-# and app-server sockets (cursor chats, Codex ~/.codex, Claude keychain).
-CURSOR_HOME="$HOME/.cursor"
-CODEX_HOME_DIR="$HOME/.codex"
-CLAUDE_HOME="$HOME/.claude"
-GOOSE_CONFIG="$HOME/.config/goose"
-GOOSE_SHARE="$HOME/.local/share/goose"
-GOOSE_STATE="$HOME/.local/state/goose"
-KEYCHAINS="$HOME/Library/Keychains"
-mkdir -p "$CURSOR_HOME/projects" "$CURSOR_HOME/chats" "$CODEX_HOME_DIR" "$CLAUDE_HOME" \
-  "$GOOSE_CONFIG" "$GOOSE_SHARE" "$GOOSE_STATE"
 export AGENTBRIDGE_A2A_FORWARD=1
 export AGENTBRIDGE_A2A_PEERS="${AGENTS[*]}"
 AGENTBRIDGE_A2A_PEERS="${AGENTBRIDGE_A2A_PEERS// /,}"
 
-# SLIM or per-agent gRPC listen ports, plus cisco.com (and subdomains) on 443.
-# Without --watch-policy the kernel enforces ports, so 443 opens to any host.
-# COLLAB_NET_ALLOW adds more HOST:PORT entries.
-NET_ALLOW_FLAGS=(
-  --net-allow cisco.com:443
-  --net-allow "*.cisco.com:443"
-)
+NET_ALLOW_FLAGS=()
 A2A_LISTEN_ADDRS=()
 if unicast_transport; then
   i=0
@@ -121,48 +112,16 @@ if unicast_transport; then
 else
   NET_ALLOW_FLAGS+=(--net-allow "$SLIM_ENDPOINT")
 fi
-if [ -n "${COLLAB_NET_ALLOW:-}" ]; then
-  IFS=',' read -r -a EXTRA_NET <<<"$COLLAB_NET_ALLOW"
-  for dest in "${EXTRA_NET[@]}"; do
-    dest="${dest#"${dest%%[![:space:]]*}"}"
-    dest="${dest%"${dest##*[![:space:]]}"}"
-    [ -n "$dest" ] || continue
-    NET_ALLOW_FLAGS+=(--net-allow "$dest")
-  done
-fi
-
-EXTRA_READ=()
-if [ -n "${AGENTBRIDGE_PROFILES_DIR:-}" ]; then
-  EXTRA_READ+=(--read "$AGENTBRIDGE_PROFILES_DIR" --read "$PWD")
-fi
-
 i=0
 for a in "${AGENTS[@]}"; do
-  register_args=(register --tool "$a" --command "$WS")
+  demo_listener_flags "$a" "${COLLAB_NET_ALLOW:-}" || exit 1
   if unicast_transport; then
-    register_args+=(--a2a-listen "${A2A_LISTEN_ADDRS[$i]}" --a2a-binding "$TRANSPORT")
+    DEMO_REGISTER_ARGS=(--a2a-listen "${A2A_LISTEN_ADDRS[$i]}" --a2a-binding "$TRANSPORT")
   else
-    register_args+=(--slim-endpoint "$SLIM_ENDPOINT")
+    DEMO_REGISTER_ARGS=(--slim-endpoint "$SLIM_ENDPOINT")
   fi
-  register_env=(
-    SHADI_AGENT_ID="$a"
-    TMPDIR="$SHADI_TMP_DIR"
-    AGENTBRIDGE_A2A_FORWARD=1
-    AGENTBRIDGE_A2A_PEERS="$AGENTBRIDGE_A2A_PEERS"
-    PYTHONDONTWRITEBYTECODE=1
-  )
-  if [ -n "${AGENTBRIDGE_PROFILES_DIR:-}" ]; then
-    register_env+=(AGENTBRIDGE_PROFILES_DIR="$AGENTBRIDGE_PROFILES_DIR")
-  fi
-  env "${register_env[@]}" \
-    "$BIN" --net-block "${NET_ALLOW_FLAGS[@]}" \
-    --read "$SHADI_TMP_DIR" --write "$SHADI_TMP_DIR" \
-    --read "$HOME" \
-    --write "$CURSOR_HOME" --write "$CODEX_HOME_DIR" --write "$CLAUDE_HOME" \
-    --write "$GOOSE_CONFIG" --write "$GOOSE_SHARE" --write "$GOOSE_STATE" \
-    --write "$KEYCHAINS" --read /opt/homebrew --read /usr \
-    --read "$(dirname "$AB")" --read "$(dirname "$BIN")" "${EXTRA_READ[@]}" -- \
-    "$AB" "${register_args[@]}" \
+  PYTHONDONTWRITEBYTECODE=1 demo_register "$a" "$WS" "${NET_ALLOW_FLAGS[@]}" \
+    --read "$(dirname "$AB")" \
     >"$LOG/$a-agent.log" 2>&1 &
   REGISTER_PIDS+=($!)
   i=$((i + 1))
@@ -174,14 +133,12 @@ case "$TRANSPORT" in
   jsonrpc) LEASE_MARK="jsonrpc://" ;;
   http+json) LEASE_MARK="http+json://" ;;
 esac
-for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15; do
-  env SHADI_AGENT_ID=avatar "$AB" list --local >"$LOG/list-local.log" 2>&1 || true
-  n=$(grep -c "$LEASE_MARK" "$LOG/list-local.log" 2>/dev/null || true)
-  [ "${n:-0}" -ge "${#AGENTS[@]}" ] && break
-  sleep 1
-done
+demo_wait_for_listeners "$LEASE_MARK" "${AGENTS[@]}" || exit 1
 step "local listeners:"
 strip <"$LOG/list-local.log" | sed 's/^/  /'
+health_status=0
+for a in "${AGENTS[@]}"; do demo_ping "$a" || health_status=1; done
+[ "$health_status" -eq 0 ] || exit "$health_status"
 
 write_lru_scaffold() {
   local dir="$1"
@@ -357,10 +314,9 @@ run_problem() {
     *) echo "unknown problem $name"; return 1 ;;
   esac
 
-  run_tests "$dir" "$testlog" || true
-  if grep -q "test result: ok" "$testlog"; then
-    step "problem $name already passes (unexpected); skipping"
-    return 0
+  if run_tests "$dir" "$testlog"; then
+    step "problem $name already passes (unexpected scaffold)"
+    return 1
   fi
 
   local max_hops=$((MAX_CYCLES * ${#AGENTS[@]}))
@@ -378,15 +334,15 @@ run_problem() {
     build_prompt "$goal" "$src" "$testlog" "$agent" "$hop" "$last_share" >"$prompt_file"
 
     step "problem $name — hop $hop / $max_hops → $agent (max 2 lines; agent picks next)"
-    env SHADI_AGENT_ID=avatar "$AB" delegate "$(cat "$prompt_file")" \
-      --to "$agent" --agent-id avatar --endpoint "$SLIM_ENDPOINT" \
-      >"$raw_file" 2>&1 || true
+    local delegate_status=0
+    demo_delegate "$agent" "$(cat "$prompt_file")" "$raw_file" || delegate_status=$?
     extract_response <"$raw_file" >"$LOG/${turn_id}.reply"
 
-    if grep -q "agentbridge error:" "$LOG/${turn_id}.reply"; then
+    if [ "$delegate_status" -ne 0 ] || [ ! -s "$LOG/${turn_id}.reply" ] ||
+       grep -q "agentbridge error:" "$LOG/${turn_id}.reply"; then
       echo "--- $turn_id ---" >>"$transcript"
       echo "DELEGATE FAILED" >>"$transcript"
-      strip <"$LOG/${turn_id}.reply" >>"$transcript"
+      strip <"$raw_file" >>"$transcript"
       echo >>"$transcript"
       step "  $agent: delegate failed (see $LOG/${turn_id}.reply)"
       agent="$(fallback_next "$agent")"
@@ -422,7 +378,7 @@ run_problem() {
       [ "$route" = "DONE" ] || route="fallback"
     fi
     if [ "$route" = "chose" ]; then
-      echo "next: $next (chose; reply=$chosen; listener shared turn over A2A)" >>"$transcript"
+      echo "next: $next (chose; reply=$chosen; see listener log for A2A delivery)" >>"$transcript"
     else
       echo "next: $next ($route${chosen:+; reply=$chosen}; no A2A share)" >>"$transcript"
     fi
@@ -430,8 +386,7 @@ run_problem() {
     echo >>"$transcript"
     step "  $agent: $(cat "$apply_note"); next $next ($route)"
 
-    run_tests "$dir" "$testlog" || true
-    if grep -q "test result: ok" "$testlog"; then
+    if run_tests "$dir" "$testlog"; then
       step "problem $name SOLVED after hop $hop ($agent)"
       echo "SOLVED $name after $turn_id" >>"$transcript"
       return 0
@@ -460,12 +415,6 @@ case "$PROBLEM" in
     ;;
   *) echo "PROBLEM must be lru, fifo, or both"; STATUS=2 ;;
 esac
-
-for p in "${REGISTER_PIDS[@]}"; do kill -INT "$p" 2>/dev/null; wait "$p" 2>/dev/null; done
-if [ -n "$NODE_PID" ]; then
-  kill "$NODE_PID" 2>/dev/null
-  wait "$NODE_PID" 2>/dev/null
-fi
 
 echo
 echo "================ local listeners ================"
