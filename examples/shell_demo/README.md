@@ -5,58 +5,93 @@ manage a sandboxed agent process in real time.
 
 ## Prerequisites
 
+Run the commands from the SHADI checkout on Linux with Landlock TCP support
+or on macOS. Install Bash, curl, and Python 3, then build `shadictl`.
+
 ```bash
 cargo build -p agntcy-shadi-cli
-cargo build -p shadi_demo_bot
 ```
 
-Rust shell ticker:
+The Rust shell ticker is also available as a separate example.
 
 ```bash
 cargo run -p shadi_demo_bot -- shell-ticker
 ```
 
-## Step 1 — Launch a demo agent in the sandbox
+## Step 1 — Start the HTTP fixture and launch the agent
 
-Open a terminal and run:
+In the **first terminal**, serve an empty file over loopback. The fixture
+returns HTTP 200 without relying on an external service or DNS.
 
 ```bash
-cargo run -p agntcy-shadi-cli -- \
-    --policy examples/shell_demo/policy.json \
-    --watch-policy \
-    -- bash examples/shell_demo/demo_agent.sh
+fixture_dir=$(mktemp -d /tmp/shadi-policy-watch-http.XXXXXX)
+: > "$fixture_dir/health.txt"
+python3 -m http.server 18765 --bind 127.0.0.1 --directory "$fixture_dir"
 ```
 
-You should see output like:
+In the **second terminal**, create a disposable file outside the checkout and
+the sandbox's default read paths. Confirm the host can read it before launch.
+
+```bash
+read_dir=$(mktemp -d /tmp/shadi-policy-watch-read.XXXXXX)
+read_dir=$(cd "$read_dir" && pwd -P)
+read_file="$read_dir/marker.txt"
+printf '%s\n' 'policy-watch read fixture' > "$read_file"
+cat "$read_file"
+```
+
+Check that the fixture returns `200`. If port 18765 is in use, start the
+fixture on another free port and use it in both URLs below.
+
+```bash
+curl --disable --silent --show-error --noproxy '*' \
+    --write-out '%{http_code}\n' http://127.0.0.1:18765/health.txt
+```
+
+Check command blocking with a direct launch. The `rm` invocation has no file
+operands, and `shadictl` rejects it with `blocked command: rm` and exit status 2.
+
+```bash
+target/debug/shadictl --policy examples/shell_demo/policy.json -- rm
+printf 'exit status: %s\n' "$?"
+```
+
+Launch the demo agent with the same policy and the two fixtures.
+
+```bash
+DEMO_PROBE_FILE="$read_file" DEMO_NETWORK_URL=http://127.0.0.1:18765/health.txt \
+    target/debug/shadictl \
+        --policy examples/shell_demo/policy.json \
+        --watch-policy \
+        -- bash examples/shell_demo/demo_agent.sh
+```
+
+The first tick should show both denials. The exact error text depends on the
+platform and curl version.
 
 ```
 control socket: /tmp/shadi-ctl-12345.sock
 [demo-agent] starting — press Ctrl-C to stop
-[demo-agent] pid=12345
-[demo-agent] http probe=http://example.com/
-[demo-agent] tcp  probe=1.1.1.1:80
-[demo-agent] probe file=/usr/sbin/sysctl
+[demo-agent] pid=12346
+[demo-agent] http probe=http://127.0.0.1:18765/health.txt
+[demo-agent] probe file=/tmp/shadi-policy-watch-read.ABCDEF/marker.txt
 [demo-agent] tick    1  14:30:00
-[demo-agent] http probe           rc=97  (no output)
-[demo-agent] tcp probe            rc=97  tcp_rc=97
-[demo-agent] file probe           rc=1   head: /usr/sbin/sysctl: Operation not permitted
-[demo-agent] delete probe         rc=1   rm: /tmp/shadi-demo-marker: Operation not permitted
+[demo-agent] http probe           result: rc=97  curl: (97) ... (2) | http_code=000
+[demo-agent] file probe           result: rc=1   head: ... Permission denied
 ```
 
-`rc=97` is `CURLE_PROXY` — the SOCKS5 proxy replied with REP=0x02 "connection not allowed",
-meaning the destination is not in the `net_allow` list.
-
-Note the **control socket** path printed to stderr — you can use it to
-attach directly, or let the shell discover it automatically.
-
-Leave this running.
+Curl typically reports `rc=97` when the SOCKS5 proxy denies the destination
+with reply code `0x02`. `http_code=000` means curl received no HTTP response.
+Confirm that the file probe reports a permission error before applying the
+read patch. Leave the fixture and agent running and note the control socket
+path printed by `shadictl`.
 
 ## Step 2 — Open the interactive shell
 
-In a **second terminal**:
+In a **third terminal**, open the SHADI shell.
 
 ```bash
-cargo run -p agntcy-shadi-cli -- shell
+target/debug/shadictl shell
 ```
 
 You'll see the SHADI banner and prompt:
@@ -99,7 +134,7 @@ shadi(shadi-ctl-12345)> /policy query
 {
   "allow_command": [],
   "allow_read": ["/path/to/project", "/usr/local", "/usr/bin", ...],
-  "block_command": ["rm", "sudo", "curl", "wget", ...],
+  "block_command": ["rm", "sudo", "wget", ...],
   "net_blocked": true,
   ...
 }
@@ -107,27 +142,13 @@ shadi(shadi-ctl-12345)> /policy query
 
 ## Step 5 — Patch the policy at runtime
 
-The demo agent is intentionally noisy: every tick it tries three things:
-
-- a TCP connect probe to `1.1.1.1:80` to show network enforcement
-- `head /usr/sbin/sysctl` (macOS) or `head /etc/hosts` (Linux) to show blocked file reads
-- `rm -f /tmp/shadi-demo-marker` to show blocked command execution
-
-This lets you demonstrate both immediate and restart-gated policy changes.
-
-First, observe that all probes are blocked: network probes return `rc=97` (proxy denies),
-the file probe returns `Operation not permitted`, and the delete probe is blocked by command policy.
-
 ### Patch network policy without restarting the process
 
-SHADI routes all outbound TCP through a loopback SOCKS5 proxy and checks the
-hostname **before DNS resolution**. A `--add-net-allow` patch updates the
-proxy's allowlist live — the child process never restarts:
-
-Allow the HTTP probe target by hostname:
+The HTTP probe uses SHADI's SOCKS5 proxy even if `NO_PROXY` includes
+loopback. Allow the fixture's IP in the live proxy allowlist.
 
 ```
-shadi(shadi-ctl-12345)> /policy patch --force --add-net-allow example.com
+shadi(shadi-ctl-12345)> /policy patch --force --add-net-allow 127.0.0.1
 {
   "accepted": true,
   "network": "applied",
@@ -135,17 +156,12 @@ shadi(shadi-ctl-12345)> /policy patch --force --add-net-allow example.com
 }
 ```
 
-After the next tick, `http probe rc=0 http_code=200` will appear — no restart.
+The next tick should show `http probe ... result: rc=0   http_code=200`.
+The agent PID stays the same.
 
-Allow the TCP probe target by IP:
+### Update the live command list
 
-```
-shadi(shadi-ctl-12345)> /policy patch --force --add-net-allow 1.1.1.1
-```
-
-After the next tick, `tcp probe rc=0 tcp_rc=0` will appear — still no restart.
-
-Show an immediate command-policy change:
+Remove `rm` from the attached session's block list and query the live policy.
 
 ```
 shadi(shadi-ctl-12345)> /policy patch --force --remove-block-command rm
@@ -157,62 +173,41 @@ shadi(shadi-ctl-12345)> /policy patch --force --remove-block-command rm
   "message": "patch applied",
   "pending_restart": []
 }
+shadi(shadi-ctl-12345)> /policy query
 ```
 
-After the next tick, the delete probe should no longer fail with `Operation not permitted`.
+`rm` disappears from `block_command` immediately. This patch updates the
+attached session's command list. The direct `shadictl -- rm` check in Step 1
+exercises the launcher's check on the top-level command. Commands spawned
+inside the running Bash process are outside that check, and new direct
+launches resolve their command lists from the policy file and CLI options.
+Omit `--force` to see the patch and confirm it interactively.
 
-Then stage a file-read allowance for restart:
+### Allow the disposable file and watch the agent restart
 
-```
-shadi(shadi-ctl-12345)> /policy patch --force --add-read /private/etc
-```
-
-On Linux, use `/etc` instead. After you restart the demo agent, the file probe should succeed.
-
-The existing patch UX is still available for dry-run and interactive confirmation:
-
-```
-shadi(shadi-ctl-12345)> /policy patch --add-allow-command npm
-patch to apply:
-{
-  "add_allow_command": ["npm"],
-  ...
-}
-apply this patch? [y/N] y
-{
-  "accepted": true,
-  "filesystem": "unchanged",
-  "commands": "applied",
-  "network": "unchanged",
-  "message": "patch applied",
-  "pending_restart": []
-}
-```
-
-Preview without sending (`--dry-run`):
+Confirm the latest file probe still shows a permission error. Copy the
+absolute path printed on the `probe file=` line into both commands below.
+The dry run previews the patch.
 
 ```
-shadi(shadi-ctl-12345)> /policy patch --dry-run --add-read /opt/tools
-dry-run: the following patch would be applied:
-{
-  "add_read": ["/opt/tools"],
-  ...
-}
-```
-
-Add a filesystem path (requires process restart):
-
-```
-shadi(shadi-ctl-12345)> /policy patch --force --add-read /opt/tools
+shadi(shadi-ctl-12345)> /policy patch --dry-run --add-read /tmp/shadi-policy-watch-read.ABCDEF/marker.txt
+shadi(shadi-ctl-12345)> /policy patch --force --add-read /tmp/shadi-policy-watch-read.ABCDEF/marker.txt
 {
   "accepted": true,
   "filesystem": "pending_restart",
   "commands": "unchanged",
   "network": "unchanged",
-  "message": "patch accepted; filesystem require process restart to take effect",
+  "message": "patch accepted; staged axes (filesystem) require manual process restart",
   "pending_restart": ["filesystem"]
 }
 ```
+
+`pending_restart` means the file allowance takes effect on relaunch. The
+patch response uses the phrase `manual process restart`. With
+`--watch-policy`, `shadictl` handles the relaunch automatically and keeps the
+same control socket. Watch for a new agent PID and
+`file probe ... result: rc=0   policy-watch read fixture`. The HTTP probe
+should still return 200.
 
 ## Step 6 — Inspect local configuration
 
@@ -250,28 +245,25 @@ detached
 shadi> /exit
 ```
 
-Then press **Ctrl-C** in the first terminal to stop the demo agent.
+Press **Ctrl-C** in the second terminal to stop the demo agent, then remove
+its disposable file and directory.
+
+```bash
+rm -- "$read_file"
+rmdir -- "$read_dir"
+```
+
+Press **Ctrl-C** in the first terminal to stop the HTTP fixture, then clean up
+its files.
+
+```bash
+rm -- "$fixture_dir/health.txt"
+rmdir -- "$fixture_dir"
+```
 
 ## Available commands
 
-shadi> /sessions                          # discover the running socket
-shadi> /attach /var/folders/.../shadi-ctl-<PID>.sock
-
-shadi(shadi-ctl-...)> /h                  # alias for /help
-shadi(shadi-ctl-...)> /policy patch --help   # per-command help
-
-shadi(shadi-ctl-...)> /policy patch --dry-run --add-allow-command npm
-# previews JSON without sending
-
-shadi(shadi-ctl-...)> /policy patch --add-allow-command npm
-# shows confirmation prompt: apply this patch? [y/N]
-
-shadi(shadi-ctl-...)> /policy patch --force --add-read /opt/tools
-# skips prompt, returns pretty-printed JSON response
-
-shadi(shadi-ctl-...)> /history --limit 5  # new command
-shadi(shadi-ctl-...)> /s                  # alias for /status
-shadi(shadi-ctl-...)> /q                  # alias for /exit| Command | Aliases | Description |
+| Command | Aliases | Description |
 |---------|---------|-------------|
 | `/help [cmd]` | `/h` | Show all commands, or detailed help for one |
 | `/status` | `/s` | Show current session status |
@@ -311,6 +303,6 @@ Type `<cmd> --help` for per-command usage, e.g. `/policy patch --help`.
 
 | File | Purpose |
 |------|---------|
-| `demo_agent.sh` | Bash demo agent with blocked command, network, and file probes |
+| `demo_agent.sh` | Bash demo agent with HTTP and file-read probes |
 | `../shadi_demo_bot` | Rust shell ticker plus a full SHADI feature bot with sandbox, memory, secrets, and SLIM checks |
-| `policy.json` | Demo policy: read-only /usr, network blocked, dangerous commands blocked |
+| `policy.json` | Demo policy with checkout access, network blocking, and a direct-launch command block list |
