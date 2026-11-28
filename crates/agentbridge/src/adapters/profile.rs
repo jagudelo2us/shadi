@@ -7,9 +7,11 @@ use serde::Deserialize;
 use shadi_mas::AgentId;
 use std::{
     collections::BTreeMap,
+    io::ErrorKind,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, Mutex, Weak},
+    time::{Duration, Instant},
 };
 
 use crate::{
@@ -369,6 +371,23 @@ struct State {
     active_conversations: BTreeMap<String, Weak<Mutex<()>>>,
 }
 
+#[derive(Debug, thiserror::Error)]
+enum RunError {
+    #[error("adapter session could not be resumed")]
+    RetrySession,
+    #[error(transparent)]
+    Adapter(#[from] CliAdapterError),
+}
+
+impl From<RunError> for CliAdapterError {
+    fn from(error: RunError) -> Self {
+        match error {
+            RunError::RetrySession => Self::Subprocess(error.to_string()),
+            RunError::Adapter(error) => error,
+        }
+    }
+}
+
 /// [`CliAdapter`] driven by a [`CliProfile`].
 pub struct ProfileAdapter {
     id: AgentId,
@@ -377,6 +396,7 @@ pub struct ProfileAdapter {
     profile: CliProfile,
     state: Mutex<State>,
     subprocess: TrackedSubprocess,
+    subprocess_timeout: Duration,
 }
 
 impl ProfileAdapter {
@@ -392,6 +412,7 @@ impl ProfileAdapter {
                 active_conversations: BTreeMap::new(),
             }),
             subprocess: TrackedSubprocess::new(),
+            subprocess_timeout: TrackedSubprocess::DEFAULT_TIMEOUT,
         }
     }
 
@@ -399,6 +420,12 @@ impl ProfileAdapter {
     /// name taken from the `--record`).
     pub fn with_agent_id(mut self, id: impl Into<String>) -> Self {
         self.id = AgentId(id.into());
+        self
+    }
+
+    /// Set the subprocess budget for one adapter operation, up to five minutes.
+    pub fn with_subprocess_timeout(mut self, timeout: Duration) -> Self {
+        self.subprocess_timeout = timeout.min(TrackedSubprocess::DEFAULT_TIMEOUT);
         self
     }
 
@@ -455,7 +482,6 @@ impl ProfileAdapter {
             .insert(conversation.to_string(), Arc::downgrade(&lock));
         Ok(lock)
     }
-
     fn session_id(&self, conversation: &str) -> Result<Option<String>, CliAdapterError> {
         self.state
             .lock()
@@ -504,7 +530,8 @@ impl ProfileAdapter {
         include_workdir_flags: bool,
         use_session: bool,
         trace_env: Option<&[(String, String)]>,
-    ) -> Result<String, CliAdapterError> {
+        deadline: Instant,
+    ) -> Result<String, RunError> {
         let session = if use_session {
             self.session_id(conversation)?
         } else {
@@ -520,7 +547,7 @@ impl ProfileAdapter {
             &self.work_dir.to_string_lossy(),
             &effective_prompt,
             effective_system.as_deref().or(system),
-            session.as_deref(),
+            session,
             include_workdir_flags,
         );
 
@@ -598,31 +625,44 @@ impl ProfileAdapter {
             cmd.env_remove(key);
         }
 
-        let output = self.subprocess.output(&mut cmd).map_err(|e| {
-            CliAdapterError::Subprocess(format!("failed to run {}: {e}", self.profile.bin))
-        })?;
+        let output = self
+            .subprocess
+            .output_until(&mut cmd, deadline)
+            .map_err(|error| {
+                let message = match error.kind() {
+                    ErrorKind::TimedOut => "adapter subprocess timed out",
+                    ErrorKind::FileTooLarge => "adapter subprocess exceeded its output limit",
+                    ErrorKind::Interrupted => "adapter subprocess stopped",
+                    _ => "failed to run adapter subprocess",
+                };
+                CliAdapterError::Subprocess(message.into())
+            })?;
         let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
         let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-
-        if !output.status.success() && stdout.is_empty() {
-            return Err(CliAdapterError::Subprocess(format!(
-                "{} exited with {}: {stderr}",
-                self.profile.bin, output.status
-            )));
-        }
 
         if let Some(spec) = &self.profile.session {
             if let Some(needle) = &spec.retry_stderr_contains {
                 if session.is_some() && (stderr.contains(needle) || stdout.contains(needle)) {
-                    return Err(CliAdapterError::Subprocess(needle.clone()));
+                    return Err(RunError::RetrySession);
                 }
             }
+        }
+
+        if !output.status.success() {
+            return Err(CliAdapterError::Subprocess(format!(
+                "adapter subprocess exited with {}",
+                output.status,
+            ))
+            .into());
+        }
+
+        if let Some(spec) = &self.profile.session {
             if let Some(sid) = spec.session_id_in(&stdout, &stderr) {
                 self.store_session(conversation, sid);
             }
         }
 
-        extract_result(&self.profile, &stdout)
+        Ok(extract_result(&self.profile, &stdout)?)
     }
 }
 
@@ -636,9 +676,8 @@ fn split_large_prompt(
     if system.is_some() || !can_use_system || prompt.len() <= MAX_INLINE_BYTES {
         return (system.map(str::to_string), prompt.to_string());
     }
-    let split_at = prompt[..MAX_INLINE_BYTES]
-        .rfind("\n\n")
-        .unwrap_or(MAX_INLINE_BYTES);
+    let limit = prompt.floor_char_boundary(MAX_INLINE_BYTES);
+    let split_at = prompt[..limit].rfind("\n\n").unwrap_or(limit);
     let context_part = prompt[..split_at].to_string();
     let question_part = prompt[split_at..].trim().to_string();
     (Some(context_part), question_part)
@@ -823,18 +862,13 @@ fn extract_result(profile: &CliProfile, stdout: &str) -> Result<String, CliAdapt
                 CliAdapterError::Protocol("json_field result missing field".into())
             })?;
             let value: serde_json::Value = serde_json::from_str(stdout)
-                .map_err(|e| CliAdapterError::Protocol(format!("unexpected json output: {e}")))?;
+                .map_err(|_| CliAdapterError::Protocol("unexpected JSON output".into()))?;
             if value
                 .get("is_error")
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false)
             {
-                let msg = value
-                    .get(field)
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("cli reported an error")
-                    .to_string();
-                return Err(CliAdapterError::Subprocess(msg));
+                return Err(CliAdapterError::Subprocess("cli reported an error".into()));
             }
             Ok(value
                 .get(field)
@@ -923,6 +957,8 @@ impl CliAdapter for ProfileAdapter {
     }
 
     fn snapshot_context(&self) -> Result<ContextPacket, CliAdapterError> {
+        let deadline = Instant::now() + self.subprocess_timeout;
+        let session = self.session_id(DEFAULT_CONVERSATION)?;
         let summary = self.run(
             DEFAULT_CONVERSATION,
             snapshot_prompt(),
@@ -930,6 +966,7 @@ impl CliAdapter for ProfileAdapter {
             self.profile.workdir_flags_on_snapshot,
             true,
             None,
+            deadline,
         )?;
         let mut pkt = ContextPacket::new(self.id.0.clone());
         pkt.conversation.push(ConversationMessage {
@@ -946,6 +983,7 @@ impl CliAdapter for ProfileAdapter {
     }
 
     fn inject_context(&self, ctx: &ContextPacket) -> Result<(), CliAdapterError> {
+        let deadline = Instant::now() + self.subprocess_timeout;
         if self.profile.system_flag.is_some() {
             self.run(
                 DEFAULT_CONVERSATION,
@@ -954,6 +992,7 @@ impl CliAdapter for ProfileAdapter {
                 self.profile.workdir_flags_on_inject,
                 false,
                 None,
+                deadline,
             )?;
         } else {
             let mut prompt = inject_system(ctx);
@@ -965,6 +1004,7 @@ impl CliAdapter for ProfileAdapter {
                 self.profile.workdir_flags_on_inject,
                 false,
                 None,
+                deadline,
             )?;
         }
         Ok(())
@@ -1014,6 +1054,7 @@ impl ProfileAdapter {
             .map(|lock| lock.lock())
             .transpose()
             .map_err(|_| CliAdapterError::Subprocess("conversation lock poisoned".to_string()))?;
+        let deadline = Instant::now() + self.subprocess_timeout;
         let session = self.session_id(conversation)?;
         match self.run(
             conversation,
@@ -1022,16 +1063,9 @@ impl ProfileAdapter {
             self.profile.workdir_flags_on_execute,
             true,
             trace_env,
+            deadline,
         ) {
-            Err(err)
-                if session.is_some()
-                    && self
-                        .profile
-                        .session
-                        .as_ref()
-                        .and_then(|s| s.retry_stderr_contains.as_deref())
-                        .is_some_and(|needle| err.to_string().contains(needle)) =>
-            {
+            Err(RunError::RetrySession) => {
                 self.clear_session(conversation);
                 self.run(
                     conversation,
@@ -1040,9 +1074,11 @@ impl ProfileAdapter {
                     self.profile.workdir_flags_on_execute,
                     false,
                     trace_env,
+                    deadline,
                 )
+                .map_err(Into::into)
             }
-            other => other,
+            other => other.map_err(Into::into),
         }
     }
 }
@@ -1662,8 +1698,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ok, "fn x() {}");
-        let err = extract_result(&p, r#"{"result":"rate limit","is_error":true}"#);
-        assert!(err.is_err());
+        let err =
+            extract_result(&p, r#"{"result":"synthetic credential","is_error":true}"#).unwrap_err();
+        assert_eq!(err.to_string(), "subprocess error: cli reported an error");
     }
 
     #[test]
@@ -2161,6 +2198,23 @@ echo '{"result":"ok","session_id":"sid-9"}'
         assert!(err.to_string().contains("exited"), "{err}");
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn execute_failed_command_with_output_reports_only_the_exit_status() {
+        let mut profile = echo_profile("");
+        profile.bin = "/bin/sh".into();
+        profile.execute.args = vec![
+            "-c".into(),
+            "printf 'synthetic credential in stdout'; printf 'synthetic credential in stderr' >&2; exit 7".into(),
+        ];
+        let adapter = ProfileAdapter::new(profile, std::env::temp_dir());
+        let err = adapter.execute_prompt("ignored").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "subprocess error: adapter subprocess exited with exit status: 7"
+        );
+    }
+
     #[test]
     fn session_is_stored_and_retried_on_stderr_needle() {
         let (_dir, script) = write_session_retry_bin();
@@ -2256,6 +2310,41 @@ fi
             "fresh: three"
         );
         assert_eq!(adapter.session_id("ctx").unwrap().as_deref(), Some("new-1"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn session_retry_shares_the_configured_subprocess_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        let marker = dir.path().join("retry-started");
+        let mut profile = echo_profile(
+            r#", "session": {
+            "json_field": "session_id",
+            "flag": "--session-id",
+            "retry_stderr_contains": "already in use"
+        }"#,
+        );
+        profile.bin = "/bin/sh".into();
+        profile.execute.args = vec![
+            "-c".into(),
+            "if [ \"$2\" = --session-id ]; then sleep 0.6; echo 'already in use' >&2; exit 1; fi; touch \"$1\"; sleep 0.6; echo done".into(),
+            "sh".into(),
+            marker.to_string_lossy().into_owned(),
+            "{session}".into(),
+        ];
+        let adapter = ProfileAdapter::new(profile, dir.path())
+            .with_subprocess_timeout(Duration::from_secs(1));
+        adapter.store_session(DEFAULT_CONVERSATION, "sid-stale".into());
+
+        let error = adapter.execute_prompt("ignored").unwrap_err();
+        assert!(
+            marker.exists(),
+            "the retry must have started within the deadline"
+        );
+        assert_eq!(
+            error.to_string(),
+            "subprocess error: adapter subprocess timed out"
+        );
     }
 
     fn write_session_echo_bin() -> (tempfile::TempDir, PathBuf) {

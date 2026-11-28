@@ -1,21 +1,22 @@
 // Copyright AGNTCY Contributors (https://github.com/agntcy)
 // SPDX-License-Identifier: Apache-2.0
 
-//! Shared subprocess-tracking helper for `CliAdapter` implementations.
-//!
-//! Every adapter that shells out to a CLI tool via `std::process::Command`
-//! (Claude Code, Copilot, Codex, ...) needs the same thing: know the PID of
-//! whatever child is currently running so `CliAdapter::kill_in_flight` can
-//! reach it during shutdown, instead of leaving it orphaned when the
-//! listener process exits out from under it. `TrackedSubprocess` is that
-//! logic, written once, so each adapter wires it in with one field and a
-//! one-line `kill_in_flight` override instead of duplicating PID-tracking
-//! per adapter.
+//! Bounded subprocess capture and shutdown for `CliAdapter` implementations.
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::io;
-use std::process::{Command, Output};
-use std::sync::Mutex;
+use std::process::{Child, Command, ExitStatus, Output};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
+
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::runtime::{Builder, Handle};
+use tokio::sync::Notify;
+use tokio::time::{sleep, timeout_at};
+
+const OUTPUT_LIMIT: usize = 1024 * 1024;
+
+type ActivePids = HashMap<u32, Arc<Notify>>;
 
 /// Environment variables holding SHADI's own secrets, or paths to its private
 /// keys. agentbridge needs them; the harness it starts does not, and a harness
@@ -84,62 +85,192 @@ pub fn withhold_for_dirctl(cmd: &mut Command) -> &mut Command {
 /// Tracks the PIDs of subprocesses for as long as they are running, so they
 /// can be killed on demand from anywhere holding a reference to this struct.
 ///
-/// A set rather than one slot: the adapter is shared across concurrent A2A
-/// tasks, so a second child would otherwise displace the first, and whichever
-/// finished first would clear the slot for the one still running.
+/// Adapters can run several A2A tasks concurrently, each with its own child.
 #[derive(Default)]
 pub struct TrackedSubprocess {
-    active_pids: Mutex<HashSet<u32>>,
+    active_pids: Mutex<ActivePids>,
 }
 
 impl TrackedSubprocess {
+    pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(300);
+
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Spawn `cmd`, remember its PID for the duration of the call, run it to
-    /// completion, and return its output — same shape as `Command::output()`,
-    /// but with the child's PID reachable via `kill()` while it's running.
+    /// Run `cmd` with a five-minute deadline and a one-MiB cap per piped stream.
+    /// On timeout or overflow, terminate and reap the child and return an error.
     pub fn output(&self, cmd: &mut Command) -> io::Result<Output> {
+        self.output_until(cmd, Instant::now() + Self::DEFAULT_TIMEOUT)
+    }
+
+    pub(crate) fn output_until(&self, cmd: &mut Command, deadline: Instant) -> io::Result<Output> {
+        let mut run = || {
+            let runtime = Builder::new_current_thread().enable_all().build()?;
+            let result = runtime.block_on(async {
+                if Instant::now() >= deadline {
+                    return Err(timed_out());
+                }
+                let (mut child, stopped) = self.spawn(cmd)?;
+                tokio::select! {
+                    biased;
+                    _ = stopped.notified() => Err(io::Error::new(io::ErrorKind::Interrupted, "adapter subprocess stopped")),
+                    result = timeout_at(deadline.into(), child.collect()) => result.map_err(|_| timed_out())?,
+                }
+            });
+            // Tokio uses blocking pipe reads on Windows. A descendant can keep
+            // a pipe open after its parent has been terminated.
+            #[cfg(windows)]
+            runtime.shutdown_background();
+            result
+        };
+
+        // The synchronous adapter can also be called from a Tokio worker.
+        if Handle::try_current().is_ok() {
+            std::thread::scope(|scope| {
+                std::thread::Builder::new()
+                    .spawn_scoped(scope, run)?
+                    .join()
+                    .map_err(|_| {
+                        io::Error::other("adapter subprocess worker stopped unexpectedly")
+                    })?
+            })
+        } else {
+            run()
+        }
+    }
+
+    fn active(&self) -> MutexGuard<'_, ActivePids> {
+        self.active_pids
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+    }
+
+    fn spawn(&self, cmd: &mut Command) -> io::Result<(TrackedChild<'_>, Arc<Notify>)> {
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        let mut active = self.active();
         let child = cmd.spawn()?;
-        let pid = child.id();
-
-        if let Ok(mut active) = self.active_pids.lock() {
-            active.insert(pid);
-        }
-
-        let result = child.wait_with_output();
-
-        if let Ok(mut active) = self.active_pids.lock() {
-            active.remove(&pid);
-        }
-
-        result
+        let stopped = Arc::new(Notify::new());
+        active.insert(child.id(), Arc::clone(&stopped));
+        Ok((
+            TrackedChild {
+                tracker: self,
+                child,
+                reaped: false,
+            },
+            stopped,
+        ))
     }
 
     /// Best-effort: terminate every child currently tracked. A no-op if
     /// nothing is running right now.
     pub fn kill(&self) {
-        let pids: Vec<u32> = match self.active_pids.lock() {
-            Ok(active) => active.iter().copied().collect(),
-            Err(_) => Vec::new(),
-        };
-        for pid in pids {
+        for (&pid, stop) in self.active().iter() {
             terminate(pid);
+            stop.notify_one();
         }
     }
+}
+
+fn timed_out() -> io::Error {
+    io::Error::new(io::ErrorKind::TimedOut, "adapter subprocess timed out")
+}
+
+struct TrackedChild<'a> {
+    tracker: &'a TrackedSubprocess,
+    child: Child,
+    reaped: bool,
+}
+
+impl TrackedChild<'_> {
+    async fn collect(&mut self) -> io::Result<Output> {
+        drop(self.child.stdin.take());
+        let stdout = self
+            .child
+            .stdout
+            .take()
+            .map(tokio::process::ChildStdout::from_std)
+            .transpose()?;
+        let stderr = self
+            .child
+            .stderr
+            .take()
+            .map(tokio::process::ChildStderr::from_std)
+            .transpose()?;
+        let (stdout, stderr) =
+            tokio::try_join!(read_output(stdout, "stdout"), read_output(stderr, "stderr"),)?;
+
+        // Keep the process unreaped during capture so shutdown can still
+        // signal its group if a descendant holds either pipe open.
+        let status = loop {
+            if let Some(status) = self.try_wait()? {
+                break status;
+            }
+            sleep(Duration::from_millis(20)).await;
+        };
+        Ok(Output {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    fn try_wait(&mut self) -> io::Result<Option<ExitStatus>> {
+        let mut active = self.tracker.active();
+        let status = self.child.try_wait()?;
+        if status.is_some() {
+            self.reaped = true;
+            active.remove(&self.child.id());
+        }
+        Ok(status)
+    }
+}
+
+impl Drop for TrackedChild<'_> {
+    fn drop(&mut self) {
+        if !self.reaped {
+            let pid = self.child.id();
+            self.tracker.active().remove(&pid);
+            #[cfg(unix)]
+            signal_group(pid, libc::SIGKILL);
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+async fn read_output(pipe: Option<impl AsyncRead + Unpin>, stream: &str) -> io::Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    if let Some(mut pipe) = pipe {
+        (&mut pipe)
+            .take(OUTPUT_LIMIT as u64)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() == OUTPUT_LIMIT && pipe.read(&mut [0]).await? != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::FileTooLarge,
+                format!("adapter subprocess {stream} exceeded {OUTPUT_LIMIT} bytes"),
+            ));
+        }
+    }
+    Ok(bytes)
 }
 
 /// SIGTERM, so the child still gets to run its own shutdown path.
 #[cfg(unix)]
 fn terminate(pid: u32) {
-    // SAFETY: `pid` is a plain integer recorded from `Child::id()` moments
-    // ago; passing it to `kill(2)` cannot violate memory safety even if the
-    // process has since exited (that just makes the call a harmless no-op,
-    // reported as ESRCH).
-    unsafe {
-        libc::kill(pid as libc::pid_t, libc::SIGTERM);
-    }
+    signal_group(pid, libc::SIGTERM);
+}
+
+#[cfg(unix)]
+fn signal_group(pid: u32, signal: libc::c_int) {
+    // SAFETY: this group was created for the tracked child and its leader
+    // has not been reaped while it remains reachable here.
+    unsafe { libc::killpg(pid as libc::pid_t, signal) };
 }
 
 /// Windows has no signals reachable from another process, so the equivalent
@@ -164,7 +295,8 @@ fn terminate(pid: u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Arc;
+    #[cfg(unix)]
+    use std::process::Stdio;
 
     #[cfg(unix)]
     #[test]
@@ -247,6 +379,12 @@ mod tests {
         assert!(tracked.active_pids.lock().unwrap().is_empty());
     }
 
+    #[tokio::test]
+    async fn synchronous_output_can_run_on_a_tokio_worker() {
+        let output = TrackedSubprocess::new().output(&mut exits_now()).unwrap();
+        assert!(output.status.success());
+    }
+
     #[test]
     fn output_surfaces_spawn_failure_without_stranding_a_pid() {
         let tracked = TrackedSubprocess::new();
@@ -261,75 +399,54 @@ mod tests {
         tracked.kill(); // must not panic
     }
 
-    #[test]
-    fn kill_terminates_a_running_child() {
-        let tracked = TrackedSubprocess::new();
-        let mut child = stays_alive().spawn().expect("spawn long-running child");
-        let pid = child.id();
-        tracked
-            .active_pids
-            .lock()
-            .expect("fresh tracker is not poisoned")
-            .insert(pid);
-        tracked.kill();
-        let status = child.wait().expect("wait after kill");
-        assert!(!status.success());
+    fn run_long_lived(tracked: &TrackedSubprocess) -> io::Result<Output> {
+        tracked.output_until(&mut stays_alive(), Instant::now() + Duration::from_secs(10))
+    }
+
+    fn wait_until_active(tracked: &TrackedSubprocess, count: usize) {
+        let started = Instant::now();
+        while tracked.active().len() < count {
+            assert!(started.elapsed() < Duration::from_secs(5));
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
     fn kill_terminates_every_concurrent_child() {
-        // The adapter is shared across concurrent A2A tasks. With one pid slot
-        // the second child displaced the first, so shutdown reached only one of
-        // them and the other outlived the listener.
         let tracked = TrackedSubprocess::new();
-        let mut first = stays_alive().spawn().expect("spawn first child");
-        let mut second = stays_alive().spawn().expect("spawn second child");
-        {
-            let mut active = tracked
-                .active_pids
-                .lock()
-                .expect("fresh tracker is not poisoned");
-            active.insert(first.id());
-            active.insert(second.id());
-        }
-
-        tracked.kill();
-
-        assert!(
-            !first.wait().expect("wait on first").success(),
-            "first child survived shutdown"
-        );
-        assert!(
-            !second.wait().expect("wait on second").success(),
-            "second child survived shutdown"
-        );
+        std::thread::scope(|scope| {
+            let first = scope.spawn(|| run_long_lived(&tracked));
+            let second = scope.spawn(|| run_long_lived(&tracked));
+            wait_until_active(&tracked, 2);
+            tracked.kill();
+            for worker in [first, second] {
+                assert_eq!(
+                    worker.join().unwrap().unwrap_err().kind(),
+                    io::ErrorKind::Interrupted
+                );
+            }
+        });
+        assert!(tracked.active().is_empty());
     }
 
     #[test]
     fn a_running_child_is_still_tracked_while_another_finishes() {
-        // Clearing the slot on completion used to drop the pid of whichever
-        // child was still running.
-        let tracked = Arc::new(TrackedSubprocess::new());
-        let mut long_lived = stays_alive().spawn().expect("spawn long-running child");
-        tracked
-            .active_pids
-            .lock()
-            .expect("fresh tracker is not poisoned")
-            .insert(long_lived.id());
+        let tracked = TrackedSubprocess::new();
+        std::thread::scope(|scope| {
+            let long_lived = scope.spawn(|| run_long_lived(&tracked));
+            wait_until_active(&tracked, 1);
 
-        let mut quick = exits_now();
-        tracked.output(&mut quick).expect("short command runs");
-
-        assert!(
             tracked
-                .active_pids
-                .lock()
-                .expect("not poisoned")
-                .contains(&long_lived.id()),
-            "a finished child cleared the pid of one still running"
-        );
-        tracked.kill();
-        let _ = long_lived.wait();
+                .output(&mut exits_now())
+                .expect("short command runs");
+            assert_eq!(tracked.active().len(), 1);
+            tracked.kill();
+            assert_eq!(
+                long_lived.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+        });
+        assert!(tracked.active().is_empty());
     }
 
     #[test]
@@ -346,11 +463,98 @@ mod tests {
             "lock should be poisoned"
         );
 
-        // Both paths skip the pid bookkeeping rather than propagating the
-        // poison: the command still runs, and shutdown still returns.
         let mut cmd = exits_now();
         let output = tracked.output(&mut cmd).expect("command still runs");
         assert!(output.status.success());
-        tracked.kill();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| run_long_lived(&tracked));
+            wait_until_active(&tracked, 1);
+            tracked.kill();
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::Interrupted
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_deadline_covers_a_descendant_holding_a_pipe_open() {
+        let tracked = TrackedSubprocess::new();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args(["-c", "sleep 30 & exit 0"]).stdout(Stdio::piped());
+        let started = Instant::now();
+        let error = tracked
+            .output_until(&mut cmd, started + Duration::from_millis(100))
+            .unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(5));
+        assert!(tracked.active().is_empty());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn deadline_kills_and_reaps_the_linux_child() {
+        let tracked = TrackedSubprocess::new();
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                tracked.output_until(&mut stays_alive(), Instant::now() + Duration::from_secs(1))
+            });
+            wait_until_active(&tracked, 1);
+            let pid = *tracked.active().keys().next().unwrap() as libc::pid_t;
+            assert_eq!(
+                worker.join().unwrap().unwrap_err().kind(),
+                io::ErrorKind::TimedOut
+            );
+            assert!(tracked.active().is_empty());
+
+            let mut status = 0;
+            // SAFETY: use the recorded PID and a valid status buffer. WNOHANG
+            // ensures the assertion cannot block if the child is still alive.
+            assert_eq!(
+                unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) },
+                -1
+            );
+            assert_eq!(
+                io::Error::last_os_error().raw_os_error(),
+                Some(libc::ECHILD)
+            );
+        });
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_bounds_each_pipe_and_keeps_output_at_the_limit() {
+        let tracked = TrackedSubprocess::new();
+        let limit = OUTPUT_LIMIT.to_string();
+        let mut cmd = Command::new("/bin/sh");
+        cmd.args([
+            "-c",
+            "head -c \"$1\" /dev/zero; head -c \"$1\" /dev/zero >&2",
+            "sh",
+            &limit,
+        ])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+        let output = tracked
+            .output_until(&mut cmd, Instant::now() + Duration::from_secs(5))
+            .unwrap();
+        assert!(output.status.success());
+        assert_eq!(output.stdout.len(), OUTPUT_LIMIT);
+        assert_eq!(output.stderr.len(), OUTPUT_LIMIT);
+
+        for stream in ["stdout", "stderr"] {
+            let mut cmd = Command::new("/bin/sh");
+            let redirect = if stream == "stderr" { " >&2" } else { "" };
+            cmd.args(["-c", &format!("exec cat /dev/zero{redirect}")])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let error = tracked
+                .output_until(&mut cmd, Instant::now() + Duration::from_secs(5))
+                .unwrap_err();
+            assert_eq!(error.kind(), io::ErrorKind::FileTooLarge);
+            assert!(error.to_string().contains(stream));
+            assert!(tracked.active().is_empty());
+        }
     }
 }
