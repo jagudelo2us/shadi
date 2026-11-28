@@ -7,7 +7,8 @@
 //! (that needs the controller channel). Instead each `register --slim-endpoint`
 //! or `--a2a-listen` writes a lease under `$SHADI_TMP_DIR/agentbridge-local`
 //! (or the process temp dir). `list --local` reads those files and drops any
-//! whose pid is gone, so a killed listener does not stay listed.
+//! whose owner is gone. Linux uses a file lock for new leases so listeners
+//! and clients can live in different PID namespaces.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -68,12 +69,36 @@ pub struct LocalAdapterRegistry {
 /// Removes the lease file when the registering process exits cleanly.
 pub struct LocalAdapterLease {
     path: PathBuf,
+    #[cfg(target_os = "linux")]
+    file: fs::File,
 }
 
 impl Drop for LocalAdapterLease {
     fn drop(&mut self) {
+        #[cfg(target_os = "linux")]
+        if !same_file(&self.file, &self.path) {
+            return;
+        }
         let _ = fs::remove_file(&self.path);
     }
+}
+
+#[cfg(target_os = "linux")]
+fn same_file(file: &fs::File, path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+
+    match (file.metadata(), fs::metadata(path)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredLease {
+    #[serde(flatten)]
+    record: LocalAdapterRecord,
+    #[serde(default)]
+    locked: bool,
 }
 
 impl LocalAdapterRegistry {
@@ -102,7 +127,9 @@ impl LocalAdapterRegistry {
             return Err(format!("unsafe agent name '{}'", record.name));
         }
         if record.did.is_empty() || (record.slim_endpoint.is_empty() && record.a2a_url.is_empty()) {
-            return Err("local adapter record needs a DID and slim_endpoint or a2a_url".to_string());
+            return Err(
+                "local adapter record needs a DID and slim_endpoint or a2a_url".to_string(),
+            );
         }
         fs::create_dir_all(&self.dir).map_err(|err| {
             format!(
@@ -116,11 +143,43 @@ impl LocalAdapterRegistry {
             let _ = fs::set_permissions(&self.dir, fs::Permissions::from_mode(0o700));
         }
         let path = self.dir.join(record_filename(&record.name, record.pid)?);
-        let body = serde_json::to_vec_pretty(record)
-            .map_err(|err| format!("serialize local adapter record: {err}"))?;
-        fs::write(&path, body)
-            .map_err(|err| format!("write local adapter lease {}: {err}", path.display()))?;
-        Ok(LocalAdapterLease { path })
+        let body = serde_json::to_vec_pretty(&StoredLease {
+            record: record.clone(),
+            locked: cfg!(target_os = "linux"),
+        })
+        .map_err(|err| format!("serialize local adapter record: {err}"))?;
+        #[cfg(target_os = "linux")]
+        {
+            use std::io::Write;
+
+            let pending = self.dir.join(format!(".lease-{}", uuid::Uuid::new_v4()));
+            let mut file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&pending)
+                .map_err(|err| {
+                    format!("create local adapter lease {}: {err}", pending.display())
+                })?;
+            let published = file
+                .try_lock()
+                .map_err(std::io::Error::from)
+                .and_then(|_| file.write_all(&body))
+                .and_then(|_| fs::rename(&pending, &path));
+            if let Err(err) = published {
+                let _ = fs::remove_file(&pending);
+                return Err(format!(
+                    "write local adapter lease {}: {err}",
+                    path.display()
+                ));
+            }
+            Ok(LocalAdapterLease { path, file })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            fs::write(&path, body)
+                .map_err(|err| format!("write local adapter lease {}: {err}", path.display()))?;
+            Ok(LocalAdapterLease { path })
+        }
     }
 
     /// Live listeners only: skip unreadable files and delete leases whose
@@ -149,18 +208,35 @@ impl LocalAdapterRegistry {
             if !looks_like_lease_filename(name) {
                 continue;
             }
-            let Ok(bytes) = fs::read(&path) else {
+            let Ok(mut file) = fs::File::open(&path) else {
                 continue;
             };
-            let Ok(record) = serde_json::from_slice::<LocalAdapterRecord>(&bytes) else {
+            let Ok(stored) = serde_json::from_reader::<_, StoredLease>(&mut file) else {
                 continue;
             };
+            let record = stored.record;
             if !is_safe_agent_name(&record.name) || record.did.is_empty() {
                 let _ = fs::remove_file(&path);
                 continue;
             }
-            if !pid_is_alive(record.pid) {
-                let _ = fs::remove_file(&path);
+            #[cfg(target_os = "linux")]
+            let is_live = if stored.locked {
+                match file.try_lock_shared() {
+                    Ok(()) => false,
+                    Err(std::fs::TryLockError::WouldBlock) => true,
+                    Err(std::fs::TryLockError::Error(_)) => continue,
+                }
+            } else {
+                pid_is_alive(record.pid)
+            };
+            #[cfg(not(target_os = "linux"))]
+            let is_live = pid_is_alive(record.pid);
+            if !is_live {
+                #[cfg(target_os = "linux")]
+                if !same_file(&file, &path) {
+                    continue;
+                }
+                let _ = fs::remove_file(path);
                 continue;
             }
             records.push(record);
@@ -314,6 +390,20 @@ mod tests {
         let record = sample("copilot", std::process::id());
         let _lease = registry.publish(&record).unwrap();
         assert_eq!(registry.list_live().unwrap(), vec![record]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn locked_lease_does_not_require_a_pid_visible_to_the_reader() {
+        let (_dir, registry) = temp_registry();
+        let record = sample("claude-code", u32::MAX / 2);
+        let lease = registry.publish(&record).unwrap();
+        assert_eq!(registry.list_live().unwrap(), vec![record]);
+
+        // Model an unclean exit where the lock is released but the file survives.
+        let LocalAdapterLease { file, .. } = &lease;
+        file.unlock().unwrap();
+        assert!(registry.list_live().unwrap().is_empty());
     }
 
     #[test]
