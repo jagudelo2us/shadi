@@ -13,6 +13,7 @@ const DEFAULT_LOCAL_ORG: &str = "agntcy";
 const DEFAULT_LOCAL_NAMESPACE: &str = "shadi";
 const DEFAULT_LOCAL_APP: &str = "agent";
 const DEFAULT_SHARED_SECRET_KEY: &str = "secops/slim_shared_secret";
+const INVITE_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Membership role in the active SLIM group session.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -155,8 +156,17 @@ impl SlimShellState {
         app.set_route(participant_name.clone(), connection_id)
             .map_err(format_slim_error)?;
         session
-            .invite_and_wait(participant_name.clone())
-            .map_err(format_slim_error)?;
+            .invite(participant_name.clone())
+            .map_err(format_slim_error)?
+            .wait_for(INVITE_TIMEOUT)
+            .map_err(|err| match err {
+                slim_bindings::SlimError::Timeout => format!(
+                    "timed out after {} seconds waiting for {} to join",
+                    INVITE_TIMEOUT.as_secs(),
+                    participant_name
+                ),
+                other => format_slim_error(other),
+            })?;
 
         let channel = self
             .active_channel
@@ -335,7 +345,7 @@ impl SlimShellState {
     }
 
     /// Agent id used for DID derivation: the app (last) component of the local name.
-    fn agent_id(&mut self) -> Result<String, String> {
+    pub(crate) fn agent_id(&mut self) -> Result<String, String> {
         Ok(self
             .local_name()?
             .components()

@@ -2,18 +2,9 @@
 # (docs/content/demos/dir-group-discovery.md). Source this in EVERY terminal:
 #   source docs/content/demos/demo-env-dir.sh
 #
-# Unlike demo-env.sh (docs/content/demos/did-agent-group.md), this file
-# deliberately does NOT set SLIM_MEMBER_DIDS for the moderator — the whole
-# point of this demo is that `shadictl slim create-group` resolves the
-# group's trust set from Agent Directory discovery instead of a hand-written
-# allow-list. Each *member* terminal still needs the moderator's own DID in
-# its own SLIM_MEMBER_DIDS to admit the moderator's invite — export it
-# per-terminal as shown in the demo.
-#
-# All DIDs below are HKDF-derived from SLIM_HUMAN_SEED (salt
-# "shadi-agent-derive") with the agent names avatar / copilot / codex /
-# claude-code, so they are deterministic for this seed. Re-derive with
-# `/slim whoami` per agent if you change the seed.
+# The moderator's `create-group` command builds its verifier from discovery,
+# any explicitly trusted DIDs, and its own DID. Participant terminals export
+# SLIM_MEMBER_DIDS with the full MLS roster after sourcing this file.
 
 export SHADI_SLIM_AUTH=did                         # select DID-JWT admission
 export SLIM_HUMAN_SEED="shadi-dir-demo-human-root-secret"
@@ -34,5 +25,13 @@ export SLIM_TLS_KEY="$SHADI_TMP_DIR/shadi-slim-mtls/client-avatar.key"
 # The local `dirctl daemon` instance every dirctl/agentbridge/shadictl call
 # in this demo talks to (see the Prerequisites section for how to start it).
 export SHADI_DIR_SERVER=127.0.0.1:8888
+
+# Initial participant verifier roster (avatar, copilot, codex) and the optional
+# Claude Code DID. Re-derive these with `/slim whoami` if you change the seed.
+export SHADI_DIR_DEMO_ROSTER="\
+did:key:z6MkwE1Y6L4KLgaQMACssnKN9LSEGTJpgdJxATgvRJAgkF76,\
+did:key:z6MkfGB4nkEoDvT6KgdPbobdXqnWh5K8jQSy3Ho5Ga6CdJFb,\
+did:key:z6MkjFJX8CHfgsZKWpS2FfQz38KyzHkf2mDo1vKJ9rMfSUvg"
+export SHADI_DIR_DEMO_CLAUDE_DID="did:key:z6MkkYR1mqCHqEutWUM6bKoqPsPj2diDu8ykXk3cZMGxeQV9"
 
 unset SLIM_MEMBER_DIDS

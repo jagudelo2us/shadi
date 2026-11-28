@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use std::borrow::Cow;
+use std::collections::BTreeSet;
 use std::io::{self, BufRead};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -188,7 +189,7 @@ Examples:
         ("/slim invite", "\
 Usage: /slim invite <organization/namespace/application>
 
-Invite a participant into the active SLIM group session.
+Invite a participant into the active SLIM group session and wait up to 30 seconds.
 
 Examples:
     /slim invite agntcy/shadi/avatar
@@ -201,6 +202,7 @@ create-group --members`) and invite whichever resolved candidates are already
 inside this group's trust set (SLIM_MEMBER_DIDS). A candidate whose DID isn't
 in the trust set is skipped with an explicit message rather than a silent
 failure — recreate the group with a broader --members set to include it.
+Each invite waits up to 30 seconds for completion.
 
 Examples:
     /slim invite-from skill:code_generation/implementation
@@ -1642,12 +1644,9 @@ pub(crate) fn run_shell_command(args: ShellArgs, initial_lines: &[String]) -> Ex
 }
 
 /// `shadictl slim create-group` — resolve `--members` specs into a DID trust
-/// superset, fold it into `SLIM_MEMBER_DIDS` for this process, optionally
-/// persist it as a `slim_mas` `GroupConfig` TOML, then create the channel and
-/// hand off into the normal interactive shell as its moderator. `/slim
-/// create`/`/slim invite`/`/slim join` are not touched by any of this — a
-/// moderator who already knows exactly who they want still uses those
-/// directly, unchanged.
+/// superset, configure the moderator's DID verifier, optionally persist the
+/// roster as a `slim_mas` `GroupConfig` TOML, then create the channel and hand
+/// off into the interactive shell as its moderator.
 pub(crate) fn run_slim_create_group_command(args: SlimCreateGroupArgs) -> ExitCode {
     if !std::env::var("SHADI_SLIM_AUTH")
         .unwrap_or_default()
@@ -1670,8 +1669,8 @@ pub(crate) fn run_slim_create_group_command(args: SlimCreateGroupArgs) -> ExitCo
 }
 
 /// Resolve `args.members`, union with any pre-existing `SLIM_MEMBER_DIDS`,
-/// persist the DIR server and trust set into this process's environment, and
-/// optionally write the result out as a `slim_mas` `GroupConfig` TOML.
+/// set up the moderator's verifier and DIR server, and optionally write the
+/// roster as a `slim_mas` `GroupConfig` TOML.
 ///
 /// No SLIM/network I/O of its own — `resolve_members` is the only call that
 /// touches the network, and `explicit:` specs skip even that — so this is
@@ -1682,11 +1681,6 @@ fn resolve_and_persist_group_trust(args: &SlimCreateGroupArgs) -> Result<(), Str
         gh_token: args.gh_token.clone(),
         limit: args.limit,
     };
-
-    // Remember the DIR server this group's membership was resolved against,
-    // so a later `/slim invite-from` in this same session defaults to it too
-    // instead of silently falling back to the production gateway.
-    std::env::set_var("SHADI_DIR_SERVER", &args.dir_server);
 
     let candidates = agentbridge::member_source::resolve_members(&args.members, &dir)
         .map_err(|err| format!("error resolving --members: {}", err))?;
@@ -1701,38 +1695,42 @@ fn resolve_and_persist_group_trust(args: &SlimCreateGroupArgs) -> Result<(), Str
 
     // Union with any pre-existing SLIM_MEMBER_DIDS the operator already set —
     // create-group only ever broadens a trust set, never narrows one.
-    let mut trust_dids = trusted_dids_from_env();
+    let mut member_dids = trusted_dids_from_env();
     for c in &candidates {
-        trust_dids.insert(c.did.clone());
+        member_dids.insert(c.did.clone());
     }
-    if trust_dids.is_empty() {
+    if member_dids.is_empty() {
         return Err(
             "error: no trusted DIDs resolved and SLIM_MEMBER_DIDS is empty — nobody would be admittable"
                 .to_string(),
         );
     }
-    let trust_dids: Vec<String> = {
-        let mut v: Vec<String> = trust_dids.into_iter().collect();
-        v.sort();
-        v
-    };
-    std::env::set_var("SLIM_MEMBER_DIDS", trust_dids.join(","));
+    let agent_id = SlimShellState::new().agent_id()?;
+    let seed = std::env::var("SLIM_HUMAN_SEED")
+        .map_err(|_| "error: SHADI_SLIM_AUTH=did requires SLIM_HUMAN_SEED".to_string())?;
+    let moderator_did = shadi_identity::AgentIdentity::derive(seed.as_bytes(), &agent_id)
+        .map_err(|err| format!("error deriving moderator DID: {}", err))?
+        .did();
+
+    // MLS verifies the moderator's own credential as well as the peers'.
+    let mut verifier_dids = member_dids.clone();
+    verifier_dids.insert(moderator_did.clone());
+    std::env::set_var(
+        "SLIM_MEMBER_DIDS",
+        verifier_dids.into_iter().collect::<Vec<_>>().join(","),
+    );
+    // Use the same Directory for later `/slim invite-from` lookups.
+    std::env::set_var("SHADI_DIR_SERVER", &args.dir_server);
 
     if let Some(path) = &args.write_config {
-        let agent_id = std::env::var("SHADI_AGENT_ID").unwrap_or_else(|_| "agent".to_string());
-        let moderator_did = std::env::var("SLIM_HUMAN_SEED")
-            .ok()
-            .and_then(|seed| shadi_identity::AgentIdentity::derive(seed.as_bytes(), &agent_id).ok())
-            .map(|agent| agent.did());
-
         let mut groups = std::collections::BTreeMap::new();
         groups.insert(
             args.channel.clone(),
             slim_mas::GroupConfig {
-                moderator_did,
-                members: trust_dids
-                    .iter()
-                    .map(|did| slim_mas::MemberConfig { did: did.clone(), role: None })
+                moderator_did: Some(moderator_did),
+                members: member_dids
+                    .into_iter()
+                    .map(|did| slim_mas::MemberConfig { did, role: None })
                     .collect(),
             },
         );
@@ -1756,7 +1754,7 @@ fn resolve_and_persist_group_trust(args: &SlimCreateGroupArgs) -> Result<(), Str
 /// admittable before inviting it — inviting a DID outside this set would
 /// fail at the SLIM layer anyway, but checking here gives a clear message
 /// instead of an opaque session error.
-fn trusted_dids_from_env() -> std::collections::HashSet<String> {
+fn trusted_dids_from_env() -> BTreeSet<String> {
     std::env::var("SLIM_MEMBER_DIDS")
         .unwrap_or_default()
         .split(',')
@@ -2307,6 +2305,8 @@ mod tests {
         let _lock = crate::lock_test_env();
         let _trust = ScopedEnvVar::unset("SLIM_MEMBER_DIDS");
         let _dir_server = ScopedEnvVar::unset("SHADI_DIR_SERVER");
+        let _local_name = ScopedEnvVar::unset("SHADI_SLIM_LOCAL_NAME");
+        let _seed = ScopedEnvVar::set("SLIM_HUMAN_SEED", "test-human-seed");
         let args = SlimCreateGroupArgs {
             channel: "agntcy/shadi/room".to_string(),
             members: vec![
@@ -2332,6 +2332,8 @@ mod tests {
         let _lock = crate::lock_test_env();
         let _trust = ScopedEnvVar::set("SLIM_MEMBER_DIDS", "did:key:preexisting");
         let _dir_server = ScopedEnvVar::unset("SHADI_DIR_SERVER");
+        let _local_name = ScopedEnvVar::unset("SHADI_SLIM_LOCAL_NAME");
+        let _seed = ScopedEnvVar::set("SLIM_HUMAN_SEED", "test-human-seed");
         let args = SlimCreateGroupArgs {
             channel: "agntcy/shadi/room".to_string(),
             members: vec!["explicit:avatar=did:key:human".to_string()],
@@ -2385,19 +2387,28 @@ mod tests {
     }
 
     #[test]
-    fn resolve_and_persist_group_trust_writes_group_config_toml() {
+    fn resolve_and_persist_group_trust_adds_moderator_to_verifier_and_preserves_roster() {
         let _lock = crate::lock_test_env();
-        let _trust = ScopedEnvVar::unset("SLIM_MEMBER_DIDS");
+        let seed = "test-human-seed";
+        let derive_did = |id| {
+            shadi_identity::AgentIdentity::derive(seed.as_bytes(), id)
+                .expect("derive test DID")
+                .did()
+        };
+        let moderator = derive_did("moderator");
+        let codex = derive_did("codex");
+        let claude = derive_did("claude-code");
+        let _trust = ScopedEnvVar::set("SLIM_MEMBER_DIDS", &claude);
         let _dir_server = ScopedEnvVar::unset("SHADI_DIR_SERVER");
+        let _auth = ScopedEnvVar::set("SHADI_SLIM_AUTH", "did");
         let _agent_id = ScopedEnvVar::set("SHADI_AGENT_ID", "avatar");
-        let _seed = ScopedEnvVar::set("SLIM_HUMAN_SEED", "test-human-seed");
-        let path = std::env::temp_dir().join(format!(
-            "shadi-test-create-group-{}.toml",
-            std::process::id()
-        ));
+        let _local_name = ScopedEnvVar::set("SHADI_SLIM_LOCAL_NAME", "custom/team/moderator");
+        let _seed = ScopedEnvVar::set("SLIM_HUMAN_SEED", seed);
+        let dir = tempfile::tempdir().expect("config directory");
+        let path = dir.path().join("mas.toml");
         let args = SlimCreateGroupArgs {
             channel: "agntcy/shadi/room".to_string(),
-            members: vec!["explicit:copilot=did:key:agent".to_string()],
+            members: vec![format!("explicit:codex={codex}")],
             dir_server: "localhost:8888".to_string(),
             gh_token: None,
             limit: 10,
@@ -2406,10 +2417,33 @@ mod tests {
 
         resolve_and_persist_group_trust(&args).expect("resolve");
 
-        let written = std::fs::read_to_string(&path).expect("config file written");
-        let _ = std::fs::remove_file(&path);
-        assert!(written.contains("did:key:agent"));
-        assert!(written.contains("agntcy/shadi/room"));
+        let config = slim_mas::load_config(&path).expect("load config");
+        assert_eq!(config.default_group(), Some(args.channel.as_str()));
+        let group = config.group(&args.channel).expect("group config");
+        assert_eq!(group.moderator_did.as_deref(), Some(moderator.as_str()));
+        let mut roster = [&codex, &claude];
+        roster.sort();
+        assert_eq!(
+            group.members.iter().map(|m| &m.did).collect::<Vec<_>>(),
+            roster,
+        );
+
+        let shadi_identity::SlimAuth::Did {
+            did, member_jwks, ..
+        } = crate::slim_shell::resolve_slim_auth("moderator").expect("moderator auth")
+        else {
+            panic!("expected DID auth");
+        };
+        assert_eq!(did, moderator);
+        let jwks: serde_json::Value = serde_json::from_str(&member_jwks).expect("verifier JWKS");
+        let keys = jwks["keys"].as_array().expect("verifier keys");
+        assert_eq!(keys.len(), 3);
+        assert_eq!(
+            keys.iter()
+                .map(|key| key["kid"].as_str().expect("key DID"))
+                .collect::<BTreeSet<_>>(),
+            BTreeSet::from([moderator.as_str(), codex.as_str(), claude.as_str()]),
+        );
     }
 
     #[test]
