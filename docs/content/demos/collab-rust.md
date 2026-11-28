@@ -1,7 +1,6 @@
 # Demo: round-robin Rust, two lines per turn
 
-Five coding-agent CLIs — **claude-code**, **copilot**, **codex**,
-**cursor-agent**, **goose** — write a small Rust library. The moderator (`avatar`) owns
+**Codex** and **Claude Code** write a small Rust library. The moderator (`avatar`) owns
 the file and starts the first hop. Each turn an agent may output **at most two
 lines of code**; a third line is discarded by the orchestrator, even if the
 model dumps a whole file. The same reply names the **next peer** (`NEXT
@@ -10,8 +9,8 @@ model dumps a whole file. The same reply names the **next peer** (`NEXT
 
 The default problem is a Vec-backed LRU cache with many stubs. `get` and
 `put` cannot finish in one two-line hop, so a live run typically needs
-on the order of **twenty turns** (default cap: `MAX_CYCLES × N` = 40 hops
-for five agents). Optional `fifo` is a shorter queue if you only want to
+multiple turns. The default cap is `MAX_CYCLES × N`, or 16 hops for
+two agents. Optional `fifo` is a shorter queue if you only want to
 smoke-test the token path.
 
 | Problem | Goal | Starting stub |
@@ -33,19 +32,22 @@ In a second terminal:
 bash docs/content/demos/watch-collab-demo.sh
 ```
 
-Only one problem, or a shorter agent set:
+Select a problem and transport:
 
 ```bash
 PROBLEM=lru bash docs/content/demos/run-collab-demo.sh
 PROBLEM=fifo MAX_CYCLES=6 bash docs/content/demos/run-collab-demo.sh
 PROBLEM=both MAX_CYCLES=10 bash docs/content/demos/run-collab-demo.sh
-COLLAB_AGENTS=goose,claude-code PROBLEM=lru MAX_CYCLES=12 bash docs/content/demos/run-collab-demo.sh
 TRANSPORT=grpc PROBLEM=fifo bash docs/content/demos/run-collab-demo.sh
 ```
 
-`--net-allow` includes `cisco.com:443` and `*.cisco.com:443`; without
-`--watch-policy` that opens port 443 to any host. Add more with
-`COLLAB_NET_ALLOW=host.example.com:443` (comma-separated).
+Live listeners require the SHADI provider proxy. Add exact destinations with
+`SHADI_DEMO_CODEX_NET_ALLOW` or `SHADI_DEMO_CLAUDE_NET_ALLOW`.
+Both listeners must return a bounded `PONG` before the coding turns begin.
+Use `COLLAB_AGENTS` to select other installed profiles, such as
+`goose,claude-code`. Set `COLLAB_NET_ALLOW` to a comma-separated list of
+additional provider `host:port` destinations for the selected live profiles.
+The WSL live validation covered Codex and Claude Code.
 
 The script starts a SLIM node (unless `TRANSPORT=grpc`), registers the adapters under
 `shadictl --net-block` (DID-signed A2A, `list --local` leases), then
@@ -89,11 +91,11 @@ your listeners.
 ## What this shows
 
 - **Token-passing collaboration** — the same listeners as the
-  [DID agent-group demo](did-agent-group.md), plus **goose**. `avatar`
+  [DID agent-group demo](did-agent-group.md). `avatar`
   starts hop 1; each agent chooses who codes next. A missing or invalid
   `NEXT` falls back to the next name in the list. `MAX_CYCLES` (default 8)
-  caps hops at `MAX_CYCLES × N` (N is the agent count). Narrow the set
-  with `COLLAB_AGENTS=goose,claude-code`.
+  caps hops at `MAX_CYCLES × N` (N is the agent count).
+  Live and scripted runs can select profile names with `COLLAB_AGENTS`.
 - **Agents are A2A servers and clients** — the coding prompt is an A2A
   `SendMessage` from `avatar` to `agntcy/shadi/<tool>-a2a`. After the CLI
   replies with `NEXT <peer>`, that same `register` process sends the
@@ -109,19 +111,9 @@ your listeners.
   orchestrator. The prompt forbids replacing signatures or tests. The LRU
   crate asserts the impl does not use `HashMap`, `BTreeMap`, `HashSet`,
   `BTreeSet`, `VecDeque`, or `LinkedList`.
-- **DID + sandbox** — same admission and `register --slim-endpoint` rules as
-  the other live demos (`--write` on `$SHADI_TMP_DIR` so leases and the
-  workspace can be written, plus `~/.cursor`, `~/.codex`, `~/.claude`, and
-  the login keychain so Claude/Copilot/Codex/Cursor can refresh tokens
-  and bind app-server sockets, plus Goose's existing config and state
-  dirs). Goose keeps its own provider settings; this demo does not set a
-  model or endpoint. Host `GOOSE_PROVIDER` / `GOOSE_MODEL` are passed as
-  `goose run --provider` / `--model`. Host `GOOSE_*`, `OPENAI_*`,
-  `*_API_KEY`, and Goose provider `api_key_env` names are forwarded.
-  `--net-allow` includes `cisco.com:443`
-  and `*.cisco.com:443` (plus any `COLLAB_NET_ALLOW` overrides). A hop only
-  produces Rust if that CLI already works on the host. Network or tool
-  errors are not applied to the file.
+- **DID and sandbox** — listeners use the same signed admission as the
+  DID demo. Each live listener gets its own provider destinations, demo
+  workspace, and CLI state path. Network or tool errors leave the source intact.
 
 ## Turn protocol
 
@@ -156,12 +148,9 @@ the end. In every case the apply step keeps **two code lines max**.
 
 ## Prerequisites
 
-Same as the DID demo: build `shadictl` and `agentbridge`, have the CLIs
-on `PATH` and authenticated (`claude` OAuth, `cursor-agent login` /
-`CURSOR_API_KEY`, Copilot/Codex already signed in, Goose already
-configured). A failed `delegate` is
-logged and that turn is skipped — no `handoff` is attempted, so a dead CLI
-does not stall the cycle. The apply cap only runs on a successful reply.
+Build `shadictl` and `agentbridge`, and authenticate `claude` and `codex`
+on `PATH`. A failed `delegate` is logged and its turn is skipped. A solve
+requires a successful `cargo test` exit status.
 
 ## After a run
 

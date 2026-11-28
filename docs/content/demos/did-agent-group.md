@@ -8,14 +8,11 @@ tell which human an agent belongs to.
 
 It uses only `shadictl` shell commands. You can run it two ways:
 
-- **One command (recommended):** `bash docs/content/demos/run-demo.sh` orchestrates the whole
-  flow — node, moderator, four agents, invites, an A2A roll-call broadcast, and real
-  task delegation to claude-code/codex/copilot — and prints the result. Best for a
-  quick, reliable demo. It prints its log dir immediately and echoes a one-line
-  status per phase as it runs; in a second terminal, `bash docs/content/demos/watch-demo.sh`
-  tails every per-agent log live (including ones from later phases, as they're
-  created) so you can watch progress in real time instead of waiting for the final
-  summary.
+- **One command:** Run `bash docs/content/demos/run-demo.sh` for the moderator,
+  Codex and Claude group, A2A roll call, and signed synthetic delegations.
+  Use `DID_GROUP_ONLY=1` to run the local group and roll call. The script prints
+  its log directory. Use `bash docs/content/demos/watch-demo.sh` in another
+  terminal to follow the logs.
 - **By hand:** drive the `shadictl` shell across a terminal per agent (steps 1–6
   below). Best for exploring; note `/slim join` blocks, so mind the choreography and
   use generous `--timeout` values.
@@ -189,113 +186,27 @@ Give every terminal the peer-list of the *other* four members and start them all
 within the timeout window — this is a genuine mesh: every member reaches every
 other member directly, not just moderator → members.
 
-## 7. Delegate a real task to the coding-agent CLIs
+## 7. Verify live Codex and Claude delegation
 
-Everything so far shows *identity* and *messaging*. This step wires in the real
-thing: **`agentbridge`** wraps the actual installed `claude`, `codex`, `copilot`,
-and `cursor-agent` CLIs as SLIM/A2A listeners, so a delegated task really invokes
-that CLI and returns its real output — using the *same* DID identity from step 1
-(agentbridge checks `SHADI_SLIM_AUTH=did` the same way `shadictl` does). Outbound
-A2A text is DID-signed; unsigned inbound parks as `AUTH_REQUIRED`.
-
-**Each agent terminal (e.g. claude-code)** — registers a live adapter backed by the
-real CLI, reachable at `agntcy/shadi/claude-code-a2a`. `agentbridge register
---slim-endpoint` refuses to start unless it's running under a SHADI sandbox with
-network blocked by default — Seatbelt/Landlock/AppContainer policies are inherited
-by child processes, so wrapping it in `shadictl` is enough to constrain whatever CLI
-tool the adapter spawns to run a task, with no extra code:
+With authenticated `codex` and `claude` in `PATH`, run the one-command demo:
 
 ```bash
-SHADI_AGENT_ID=claude-code target/debug/shadictl --net-block --net-allow "$SLIM_ENDPOINT" \
-  --read "$SHADI_TMP_DIR" --allow "$SHADI_TMP_DIR/agentbridge-local" -- \
-  target/debug/agentbridge register --tool claude-code \
-  --command "$(pwd)" --slim-endpoint "$SLIM_ENDPOINT"
+cargo build -p agntcy-shadi-cli -p agntcy-agentbridge-cli
+bash docs/content/demos/run-demo.sh
 ```
 
-```text
-Registered Claude Code adapter (agent id: claude-code, dir: /path/to/shadi)
-Starting SLIM A2A listener on 127.0.0.1:47560 as agntcy/shadi/claude-code-a2a ...
-[agentbridge] ready — listening on agntcy/shadi/claude-code-a2a
-```
+The live listeners run in temporary workspaces with blocked network access and
+provider-specific proxy destinations. Each listener must return `PONG` to a
+signed A2A request. Registration alone does not establish that its provider is
+reachable. Adjust the time limit with `SHADI_DEMO_DELEGATE_TIMEOUT` (seconds).
+See the per-agent `*-agent.log` and `*-ping.log` for failed runs.
 
-Repeat for `codex`, `copilot`, and `cursor-agent` (same shape, `--tool <name>`).
-`--allow "$SHADI_TMP_DIR/agentbridge-local"` lets the listener write its lease
-there, which `agentbridge list --local` reads; the rest of `$SHADI_TMP_DIR`
-(the mTLS material) stays read-only.
-
-Then, from any terminal, list the listeners this machine just started:
-
-```bash
-target/debug/agentbridge list --local
-```
-
-```text
-Local agentbridge adapters:
-claude-code  did=did:key:z6MkhRuJ…  slim://127.0.0.1:47560
-codex  did=did:key:z6MkmaFF…  slim://127.0.0.1:47560
-copilot  did=did:key:z6MkmJUc…  slim://127.0.0.1:47560
-cursor-agent  did=did:key:z6MktdzQ…  slim://127.0.0.1:47560
-```
-
-**Moderator terminal** — delegates one real task to each (same shape for
-`cursor-agent`):
-
-```bash
-target/debug/agentbridge delegate "Reply with exactly the single word: PONG" \
-  --to claude-code --agent-id avatar --endpoint "$SLIM_ENDPOINT"
-```
-
-```text
-Delegating task 09024c44-... to 'claude-code'...
-Response from 'claude-code' (5518ms):
-PONG
-```
-
-The listener terminal prints the same round trip from its side:
-
-```text
-┌─ A2A recv [claude-code] task ...
-│  Reply with exactly the single word: PONG
-└─────────────────────────────────────────────────────────
-┌─ A2A send [claude-code] (5518 ms)
-│  PONG
-└─────────────────────────────────────────────────────────
-```
-
-**Chaining a real task across agents** — `run-demo.sh` does this for real: it
-delegates a disk-usage check to `codex`, a top-CPU-processes check to `copilot`,
-then hands *both real outputs* to `claude-code` and asks it to synthesize an
-operational report — each step genuinely depends on the previous agent's result,
-not a canned reply. By hand, that's three `delegate` calls chained through shell
-variables:
-
-```bash
-DISK=$(target/debug/agentbridge delegate \
-  "Run a disk usage check on this machine (e.g. df -h) and report the real output." \
-  --to codex --agent-id avatar --endpoint "$SLIM_ENDPOINT")
-CPU=$(target/debug/agentbridge delegate \
-  "Rank the top 10 processes on this machine by CPU usage (e.g. ps aux) and report the real output." \
-  --to copilot --agent-id avatar --endpoint "$SLIM_ENDPOINT")
-target/debug/agentbridge delegate \
-  "Summarize these two real system-health snippets into a short report, flagging anything concerning:\n\n$DISK\n\n$CPU" \
-  --to claude-code --agent-id avatar --endpoint "$SLIM_ENDPOINT"
-```
-
-`claude-code`'s response is a real report — e.g. flagging a disk volume nearing
-capacity or a process with unexpectedly high CPU — built from the other two
-agents' real command output.
-
-This is a genuinely live `claude`/`copilot`/`cursor-agent` process handling the
-prompt — swap the message for any real coding task to see it delegated end to
-end. Native handoff uses the same specs as `coordinate`:
-
-```bash
-target/debug/agentbridge handoff --from copilot --to claude-code
-```
-
-`codex`'s success depends on your local `codex` CLI/model configuration (an
-unsupported default model returns a `400` from the OpenAI backend, unrelated to
-SHADI); that's an environment issue, not a bug in this wiring.
+Use `SHADI_DEMO_CODEX_NET_ALLOW` or `SHADI_DEMO_CLAUDE_NET_ALLOW` to add exact
+`host:port` entries for a locally configured provider. The launcher supports
+SOCKS5 and HTTPS CONNECT through the same allowlist. On Linux, the Claude
+listener needs `unshare` and unprivileged PID namespaces for its private
+procfs. Use `SHADI_DEMO_CODEX_MODEL` to select an account-supported model
+for this demo run.
 
 ## How admission works (under the hood)
 
